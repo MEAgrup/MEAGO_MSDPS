@@ -78,3 +78,14 @@ export function readMerchantTarget(
     },
   };
 }
+
+// ---- Link kontrak SPK/MoU (migrasi 0385) ------------------------------------
+// Cermin is_valid_contract_url() (0378): http/https, host bertitik, tanpa
+// spasi, maks 2048 karakter. DB tetap otoritas akhir (CHECK + RPC); ini hanya
+// supaya pesan errornya ramah sebelum menyentuh DB.
+const CONTRACT_URL_RE =
+  /^https?:\/\/[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:[0-9]{1,5})?([/?#]\S*)?$/i;
+
+export function isValidContractUrl(value: string): boolean {
+  return value.length <= 2048 && CONTRACT_URL_RE.test(value);
+}

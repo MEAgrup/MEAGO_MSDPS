@@ -72,6 +72,7 @@ export function RegisterDealModal({
                   benefitOptions={benefitOptions}
                   nominalHistoryByLead={nominalHistoryByLead}
                   withCdpsPlan
+                  withContractUrl
                   defaults={
                     fixedLead
                       ? {

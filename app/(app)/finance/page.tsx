@@ -209,7 +209,7 @@ export default async function FinancePage() {
                     )}
                   </td>
                   <td>
-                    <ContractLink url={t.contract_url} />
+                    <ContractLink url={t.contract_url} pendingCheck={Number(t.amount_verified) === 0} />
                     {canVerify && t.contract_url && <ContractUrlForm transactionId={t.id} />}
                   </td>
                   {canVerify && (
@@ -217,9 +217,8 @@ export default async function FinancePage() {
                       <VerifyForm
                         transactionId={t.id}
                         outstanding={Number(t.amount_outstanding)}
-                        needsContract={
-                          t.contract_url ? undefined : { required: Number(t.amount_verified) === 0 }
-                        }
+                        contractUrl={t.contract_url}
+                        firstVerification={Number(t.amount_verified) === 0}
                       />
                     </td>
                   )}

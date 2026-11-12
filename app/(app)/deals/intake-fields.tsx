@@ -25,6 +25,7 @@ export type DealIntakeDefaults = {
   konten_needed?: number | "";
   total_jam_live?: number | "";
   brief_link?: string;
+  contract_url?: string;
   payment_intent?: string;
   merchant_gmv_baseline?: number | "";
   merchant_target_gmv?: number | "";
@@ -48,6 +49,7 @@ export function DealIntakeFields({
   nominalHistoryByLead,
   defaults,
   withCdpsPlan,
+  withContractUrl,
   hasFinanceTransaction,
 }: {
   idPrefix: string;
@@ -60,6 +62,10 @@ export function DealIntakeFields({
   // "Tidak perlu CDPS") untuk deal Berbayar. Form edit tidak — rencana CDPS
   // deal yang sudah ada diatur lewat tombol "Layanan CDPS" di barisnya.
   withCdpsPlan?: boolean;
+  // Migrasi 0385: form "Daftarkan Transaksi" meminta link kontrak SPK/MoU
+  // (wajib untuk Berbayar). Form edit tidak — link deal yang sudah ada
+  // diisi/diganti lewat kolom "Kontrak SPK/MoU" di barisnya, tanpa approval.
+  withContractUrl?: boolean;
   // Deal sudah punya transaksi Finance ⇒ pilihan cara bayar tidak relevan lagi.
   hasFinanceTransaction?: boolean;
 }) {
@@ -290,6 +296,24 @@ export function DealIntakeFields({
           </select>
           <p className="hint">
             Transaksi Finance dibuat otomatis saat deal disimpan — Finance tinggal memverifikasi pembayaran.
+          </p>
+        </>
+      )}
+
+      {bentuk === "Berbayar" && withContractUrl && (
+        <>
+          <label>Link Kontrak SPK/MoU *</label>
+          <input
+            name="contract_url"
+            type="url"
+            pattern="https?://.+"
+            placeholder="https://drive.google.com/…"
+            defaultValue={defaults?.contract_url ?? ""}
+            required
+          />
+          <p className="hint">
+            Link SPK/MoU yang sudah ditandatangani merchant (pastikan akses link bisa dibuka Finance). Finance
+            mengecek link ini sebelum meng-ACC pembayaran.
           </p>
         </>
       )}
