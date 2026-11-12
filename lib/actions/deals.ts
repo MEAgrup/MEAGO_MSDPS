@@ -3,7 +3,13 @@
 import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
 import { isBrandCategory, isDealStatus, normalizePhone62 } from "@/lib/leads/intake";
-import { isBentukKerjasama, isOpsName, readMerchantTarget, type MerchantTargetFields } from "@/lib/deals/intake";
+import {
+  isBentukKerjasama,
+  isOpsName,
+  isValidContractUrl,
+  readMerchantTarget,
+  type MerchantTargetFields,
+} from "@/lib/deals/intake";
 import { parseIntTolerant, parseRupiah } from "@/lib/mcn/parsers";
 import { readCdpsPlan, type CdpsPlan } from "@/lib/bridge/plan";
 import { upsertCdpsPlan, tryEnqueueNow, describeEnqueue } from "@/lib/bridge/server";
@@ -276,6 +282,17 @@ export async function registerDealTransaction(
   // Migrasi 0377: deal Berbayar WAJIB memilih layanan CDPS atau "Tidak perlu
   // CDPS" sejak didaftarkan — supaya begitu Finance memverifikasi, deal bisa
   // diteruskan otomatis tanpa BD kembali menekan tombol.
+  // Migrasi 0385: link kontrak SPK/MoU diisi BD di sini (bukan lagi Finance).
+  // Wajib untuk deal Berbayar — trigger brand_deals_sync_contract_url
+  // menyalinnya ke transaksi Finance, Finance tinggal cek & ACC.
+  const contract_url = String(formData.get("contract_url") ?? "").trim() || null;
+  if (parsed.fields.bentuk_kerjasama === "Berbayar" && !contract_url) {
+    return { ok: false, message: "[link kontrak SPK/MoU wajib diisi untuk deal Berbayar]" };
+  }
+  if (contract_url && !isValidContractUrl(contract_url)) {
+    return { ok: false, message: "[link kontrak tidak valid — harus diawali http:// atau https://]" };
+  }
+
   let cdpsPlan: CdpsPlan | null = null;
   if (parsed.fields.bentuk_kerjasama === "Berbayar") {
     const planParsed = readCdpsPlan(formData);
@@ -287,7 +304,7 @@ export async function registerDealTransaction(
 
   const { data: deal, error } = await supabase
     .from("brand_deals")
-    .insert({ brand_name: parsed.brand_name, sourced_by_role, ...parsed.fields })
+    .insert({ brand_name: parsed.brand_name, sourced_by_role, contract_url, ...parsed.fields })
     .select("id, code")
     .single();
   if (error) return { ok: false, message: `Gagal menyimpan transaksi: ${error.message}` };
@@ -471,6 +488,31 @@ async function ensurePoiFinance(
   });
   if (error) return ` Transaksi Finance belum terbuat (${error.message}) — klik "Buat Transaksi Finance" di baris deal.`;
   return ` Transaksi Finance ${data as string} otomatis dibuat (${paymentIntent}) — menunggu verifikasi Finance.`;
+}
+
+// setDealContractUrl (migrasi 0385) — BD/CM mengisi atau mengganti link
+// kontrak SPK/MoU deal dari baris /deals, langsung (tanpa approval Director)
+// selama Finance belum memverifikasi pembayaran pertama. Gerbang wewenang +
+// kunci "sudah diverifikasi" ada di RPC set_deal_contract_url().
+export async function setDealContractUrl(_prev: ActionResult | null, formData: FormData): Promise<ActionResult> {
+  const { supabase, user, me } = await ctx();
+  if (!user || !me) return { ok: false, message: "Tidak terautentikasi." };
+  if (!canManageDeals(me)) return { ok: false, message: "Tidak berwenang mengubah link kontrak." };
+
+  const p_deal_id = String(formData.get("deal_id") ?? "").trim();
+  const p_contract_url = String(formData.get("contract_url") ?? "").trim();
+  if (!p_deal_id) return { ok: false, message: "Deal tidak valid." };
+  if (!p_contract_url) return { ok: false, message: "[link kontrak SPK/MoU wajib diisi]" };
+  if (!isValidContractUrl(p_contract_url)) {
+    return { ok: false, message: "[link kontrak tidak valid — harus diawali http:// atau https://]" };
+  }
+
+  const { error } = await supabase.rpc("set_deal_contract_url", { p_deal_id, p_contract_url });
+  if (error) return { ok: false, message: error.message };
+
+  revalidatePath("/deals");
+  revalidatePath("/finance");
+  return { ok: true, message: "Link kontrak tersimpan — Finance tinggal mengecek & meng-ACC." };
 }
 
 // createPoiFinance (B0, bridge MSDPS→CDPS Fase 1) — menyambungkan

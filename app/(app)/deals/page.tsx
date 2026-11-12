@@ -9,7 +9,7 @@ const DEAL_COLUMNS =
   "tanggal_mulai_kontrak, tanggal_akhir_kontrak, bentuk_kerjasama, nominal_harga, benefit, " +
   "visit_start_date, visit_start_time, visit_end_date, visit_end_time, kreator_needed, konten_needed, " +
   "total_jam_live, brief_link, merchant_gmv_baseline, merchant_target_gmv, link_akun_merchant, kategori_merchant, " +
-  "transaction_id, created_at";
+  "contract_url, transaction_id, created_at";
 
 const CHANGE_REQUEST_COLUMNS =
   "id, deal_id, deal_code, deal_brand_name, action, payload, status, requested_by, requested_at, " +
@@ -88,17 +88,31 @@ export default async function DealsPage() {
     trxIds.length > 0
       ? await supabase
           .from("transactions")
-          .select("id, released_to_account_at, amount_verified, total_agreed_value")
+          .select("id, released_to_account_at, amount_verified, total_agreed_value, contract_url")
           .in("id", trxIds)
       : { data: [] };
-  type TrxRow = { id: string; released_to_account_at: string | null; amount_verified: number | null; total_agreed_value: number };
+  type TrxRow = {
+    id: string;
+    released_to_account_at: string | null;
+    amount_verified: number | null;
+    total_agreed_value: number;
+    contract_url: string | null;
+  };
   const verifiedByTrxId: Record<string, boolean> = {};
   const paymentByTrxId: Record<string, PaymentInfo> = {};
+  const trxContractById: Record<string, string> = {};
   for (const t of (trxRaw as TrxRow[] | null) ?? []) {
     verifiedByTrxId[t.id] = !!t.released_to_account_at;
+    if (t.contract_url) trxContractById[t.id] = t.contract_url;
     paymentByTrxId[t.id] = {
       paid_percent: paidPercent({ amount_verified: t.amount_verified ?? 0, total_agreed_value: t.total_agreed_value }),
     };
+  }
+  // Link kontrak SPK/MoU (0385): yang dicek Finance adalah link di transaksi —
+  // tampilkan itu bila ada (mis. diganti Finance, atau transaksi lama yang
+  // linknya diisi Finance sebelum 0385), selain itu link yang diisi BD.
+  for (const d of deals) {
+    if (d.transaction_id && trxContractById[d.transaction_id]) d.contract_url = trxContractById[d.transaction_id];
   }
 
   const cdpsPlanByDeal: Record<string, CdpsPlanInfo> = {};

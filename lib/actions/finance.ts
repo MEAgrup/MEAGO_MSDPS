@@ -24,6 +24,11 @@ export async function verifyPayment(
   if (!p_transaction_id || !(p_amount > 0)) {
     return { ok: false, message: "Jumlah verifikasi harus lebih dari 0." };
   }
+  // 0385: link SPK/MoU diisi BD; di verifikasi pertama Finance wajib
+  // menyatakan sudah mengecek link itu (verify_payment mencatat siapa & kapan).
+  if (formData.get("contract_check_required") === "1" && formData.get("contract_ok") !== "on") {
+    return { ok: false, message: "Centang dulu: link SPK/MoU dari BD sudah dicek & benar." };
+  }
 
   const { data, error } = await supabase.rpc("verify_payment", {
     p_transaction_id,

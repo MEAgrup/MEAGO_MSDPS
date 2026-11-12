@@ -10,6 +10,7 @@ import {
   rejectDealChangeRequest,
   cancelDealChangeRequest,
   createPoiFinance,
+  setDealContractUrl,
   type ActionResult,
 } from "@/lib/actions/deals";
 import { saveCdpsPlan } from "@/lib/actions/bridge";
@@ -51,6 +52,9 @@ export type Deal = {
   merchant_target_gmv: number | null;
   link_akun_merchant: string | null;
   kategori_merchant: string | null;
+  // Migrasi 0385 — link kontrak SPK/MoU yang diisi BD (page.tsx menimpanya
+  // dengan link di transaksi Finance bila ada).
+  contract_url: string | null;
   // B0 (bridge MSDPS→CDPS Fase 1) — null selama nol transaksi Finance dibuat
   // untuk deal ini; begitu terisi, "Buat Transaksi Finance" tidak lagi tampil
   // (create_poi_finance() sendiri menolak dobel: [transaksi untuk deal ini
@@ -179,6 +183,73 @@ function CreatePoiFinanceButton({ dealId, label }: { dealId: string; label: stri
       {state && !state.ok && (
         <span className="badge red" title={state.message}>
           gagal
+        </span>
+      )}
+    </form>
+  );
+}
+
+// Link kontrak SPK/MoU (migrasi 0385) — BD yang mengisi, Finance yang
+// mengecek & meng-ACC di /finance. BD bisa mengisi/mengganti langsung (tanpa
+// approval Director) selama pembayaran belum diverifikasi; sesudahnya link
+// terkunci dan perubahan lewat Finance.
+function DealContractCell({ deal, verified }: { deal: Deal; verified: boolean }) {
+  const [open, setOpen] = useState(false);
+  const [state, action, pending] = useActionState<ActionResult | null, FormData>(setDealContractUrl, null);
+
+  useEffect(() => {
+    if (state?.ok) setOpen(false);
+  }, [state]);
+
+  if (verified) {
+    return deal.contract_url ? (
+      <a className="badge green" href={deal.contract_url} target="_blank" rel="noopener noreferrer" title="Sudah di-ACC Finance">
+        SPK ✓
+      </a>
+    ) : null;
+  }
+  if (!open) {
+    return (
+      <>
+        {deal.contract_url && (
+          <a className="badge indigo" href={deal.contract_url} target="_blank" rel="noopener noreferrer" title="Menunggu dicek Finance">
+            SPK ↗
+          </a>
+        )}
+        <button
+          type="button"
+          className={deal.contract_url ? "sm ghost2" : "sm warnbtn"}
+          onClick={() => setOpen(true)}
+          title="Link kontrak SPK/MoU yang akan dicek Finance"
+        >
+          {deal.contract_url ? "Ganti SPK" : "Isi Link SPK"}
+        </button>
+        {state?.ok && <span className="badge green">ok</span>}
+      </>
+    );
+  }
+  return (
+    <form action={action} className="inline-form">
+      <input type="hidden" name="deal_id" value={deal.id} />
+      <input
+        name="contract_url"
+        type="url"
+        pattern="https?://.+"
+        placeholder="Link kontrak SPK/MoU"
+        defaultValue={deal.contract_url ?? ""}
+        required
+        autoFocus
+        style={{ width: 200 }}
+      />
+      <button className="sm" disabled={pending}>
+        {pending ? "…" : "Simpan"}
+      </button>
+      <button type="button" className="sm ghost2" onClick={() => setOpen(false)} disabled={pending}>
+        Batal
+      </button>
+      {state && !state.ok && (
+        <span className="badge red" title={state.message}>
+          {state.message}
         </span>
       )}
     </form>
@@ -1220,6 +1291,12 @@ export function DealsBoard({
                         needsApproval={!canEditDelete}
                         blocked={!canEditDelete && pendingRequestByDeal.has(d.id)}
                       />
+                      {d.bentuk_kerjasama === "Berbayar" && (
+                        <DealContractCell
+                          deal={d}
+                          verified={!!(d.transaction_id && verifiedByTrxId[d.transaction_id])}
+                        />
+                      )}
                       {d.bentuk_kerjasama === "Berbayar" && !d.transaction_id && (
                         <CreatePoiFinanceButton dealId={d.id} label={d.brand_name} />
                       )}
