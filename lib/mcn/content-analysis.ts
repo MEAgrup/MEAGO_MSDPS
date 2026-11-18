@@ -182,6 +182,11 @@ const DATA_FIELD_MAP: Record<string, Field> = {
   "video completion rate": "videoCompletionRate",
   "like rate": "likeRate",
   "comment rate": "commentRate",
+  // Export Video List v2 (TikTok GO, ±Sep 2026 — dikenali juga di lib/merchant-report/
+  // video-list.ts HEADER_ALIAS): header berganti nama, isinya sama.
+  industry: "locationIndustryRaw",
+  "current status": "statusRaw",
+  "creator binding status": "creatorLinkStatus",
 };
 
 const DECIMAL_FIELDS: Field[] = [

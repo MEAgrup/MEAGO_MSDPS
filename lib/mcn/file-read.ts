@@ -46,6 +46,21 @@ export async function readWorkbookSheets(file: File): Promise<{ name: string; ce
   return [{ name: "Data", cells: parseCsvText(stripBom(buf.toString("utf-8"))) }];
 }
 
+// Sama seperti readWorkbookSheets, untuk file yang dibaca server dari Supabase Storage
+// (buffer + nama file asli). Dipakai upload GMV Video: file besar tidak lewat body server
+// action (batas 2 MB), melainkan diunggah browser langsung ke Storage.
+export function readWorkbookSheetsFromBuffer(
+  buf: Buffer | Uint8Array,
+  fileName: string
+): { name: string; cells: string[][] }[] {
+  const name = fileName.toLowerCase();
+  const b = Buffer.from(buf);
+  if (name.endsWith(".csv") || name.endsWith(".tsv") || name.endsWith(".txt")) {
+    return [{ name: "Data", cells: parseCsvText(stripBom(b.toString("utf-8"))) }];
+  }
+  return parseXlsxAllSheets(b);
+}
+
 function parseXlsxAllSheets(buf: Buffer): { name: string; cells: string[][] }[] {
   const workbook = XLSX.read(buf, { type: "buffer" });
   return workbook.SheetNames.map((sheetName) => {
