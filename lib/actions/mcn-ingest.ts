@@ -17,7 +17,19 @@ import {
   type WorkbookSheet,
 } from "@/lib/mcn/creator-analysis";
 import { validateW1W5Period } from "@/lib/mcn/weeks";
-import { parseGmvCategory, gmvCategoryLabel, type GmvSubCategory } from "@/lib/mcn/gmv-category";
+import {
+  resolveCreatorsByUsername,
+  normalizeUsername,
+  type CreatorMaster,
+  type CreatorMatchClient,
+} from "@/lib/mcn/creator-match";
+import {
+  parseGmvCategory,
+  gmvCategoryLabel,
+  isUploadCategory,
+  uploadCategoryLabel,
+  type GmvSubCategory,
+} from "@/lib/mcn/gmv-category";
 import { buildMonthlyAverages, type AverageRow } from "@/lib/mcn/weeks";
 
 export type ActionResult = { ok: boolean; message: string };
@@ -329,6 +341,14 @@ export async function runIngest(
   // Kategori export (0383). Kosong/"all" = jalur lama tanpa perubahan.
   const category = parseGmvCategory(String(formData.get("category") ?? ""));
   if (category === null) return { ok: false, message: "Kategori upload tidak dikenal." };
+  // Form hanya menawarkan Content & Live (2026-11-13). Dining/Accommodation/TTD lama tetap
+  // terbaca, tapi tidak lagi diterima sebagai upload baru.
+  if (!isUploadCategory(category)) {
+    return {
+      ok: false,
+      message: `Kategori ${gmvCategoryLabel(category)} tidak lagi bisa diunggah. Pilih Content atau Live.`,
+    };
+  }
 
   let sheets: WorkbookSheet[];
   let hash8: string;
@@ -355,7 +375,7 @@ export async function runIngest(
   if (category !== "all") {
     return {
       ok: false,
-      message: `Upload kategori ${gmvCategoryLabel(category)} hanya untuk file export Creator Analysis (sheet Filter + Data).`,
+      message: `Upload kategori ${uploadCategoryLabel(category)} hanya untuk file export Creator Analysis (sheet Filter + Data).`,
     };
   }
   const cells: string[][] = sheets[0]?.cells ?? [];
@@ -626,16 +646,6 @@ export async function runIngest(
 }
 
 // Master kreator yang di-resolve pada jalur Creator Analysis (kolom yg dibaca utk resolve+sync).
-type CreatorMaster = {
-  id: string;
-  username: string | null;
-  name: string | null;
-  city: string | null;
-  creator_level: string | null;
-  binding_status: string | null;
-  owner_cpm_id: string | null;
-  status: string | null;
-};
 
 // Jalur ingest format "Creator Analysis" (workbook Filter+Data). Identitas by USERNAME.
 // Menyimpan summary (sales value + redemption), sync master (info saja), alert binding_lost,
@@ -675,75 +685,17 @@ async function runCreatorAnalysisIngest(
   const cfg = new Map<string, unknown>((cfgRows ?? []).map((r) => [r.key, r.value]));
   const perfDrop = cfg.has("mcn.perf_drop") ? Number(cfg.get("mcn.perf_drop")) : 0.15;
 
-  // d. Resolve kreator BY USERNAME (fallback name → backfill username; else insert baru).
-  const { data: existingRaw, error: exErr } = await supabase
-    .from("mcn_creators")
-    .select("id, username, name, city, creator_level, binding_status, owner_cpm_id, status")
-    .eq("platform", platform);
-  if (exErr) return { ok: false, message: `Gagal membaca master kreator: ${exErr.message}` };
-  const existing = (existingRaw ?? []) as CreatorMaster[];
-
-  const byUsername = new Map<string, CreatorMaster>(); // lower(username) → master
-  const byName = new Map<string, CreatorMaster>(); // lower(name) → master
-  for (const c of existing) {
-    if (c.username) byUsername.set(c.username.toLowerCase(), c);
-    if (c.name) byName.set(c.name.toLowerCase(), c);
-  }
-
-  const autoCreated: string[] = [];
-  const toInsert: { name: string; username: string; platform: string; status: string }[] = [];
-  const insertSeen = new Set<string>(); // lower(username) yg sudah dijadwalkan insert
-  const backfillIds: { id: string; username: string }[] = [];
-
-  for (const row of rows) {
-    const uKey = row.username.toLowerCase();
-    if (byUsername.has(uKey)) continue; // sudah cocok by username
-
-    const nameMatch = byName.get(row.name.toLowerCase());
-    if (nameMatch) {
-      // Fallback name: pakai master itu + BACKFILL kolom username.
-      nameMatch.username = row.username;
-      byUsername.set(uKey, nameMatch);
-      backfillIds.push({ id: nameMatch.id, username: row.username });
-      continue;
-    }
-
-    if (!insertSeen.has(uKey)) {
-      insertSeen.add(uKey);
-      toInsert.push({ name: row.name, username: row.username, platform, status: "aktif" });
-      autoCreated.push(row.username);
-    }
-  }
-
-  // Backfill username pada kreator yang cocok by name (best-effort per row).
-  for (const b of backfillIds) {
-    const { error } = await supabase.from("mcn_creators").update({ username: b.username }).eq("id", b.id);
-    if (error) return { ok: false, message: `Gagal backfill username: ${error.message}` };
-  }
-
-  // Insert kreator baru (batch) → daftarkan ke byUsername.
-  if (toInsert.length > 0) {
-    const { data: created, error: cErr } = await supabase
-      .from("mcn_creators")
-      .insert(toInsert)
-      .select("id, username");
-    if (cErr) return { ok: false, message: `Gagal membuat kreator baru: ${cErr.message}` };
-    const insertData = new Map(toInsert.map((t) => [t.username.toLowerCase(), t]));
-    for (const c of created ?? []) {
-      const uname = (c.username as string | null) ?? "";
-      const src = insertData.get(uname.toLowerCase());
-      byUsername.set(uname.toLowerCase(), {
-        id: c.id as string,
-        username: uname,
-        name: src?.name ?? uname,
-        city: null,
-        creator_level: null,
-        binding_status: null,
-        owner_cpm_id: null,
-        status: "aktif",
-      });
-    }
-  }
+  // d. Resolve kreator BY USERNAME (fallback nama → backfill username; else insert baru).
+  //    Master dibaca PER HALAMAN — dulu satu select terpotong 1000 baris oleh Supabase, jadi
+  //    kreator lama di luar 1000 baris dianggap baru & menabrak unique index username
+  //    (bug 2026-11-13, lihat lib/mcn/creator-match.ts).
+  const resolved = await resolveCreatorsByUsername(
+    supabase as unknown as CreatorMatchClient,
+    platform,
+    rows
+  );
+  if (!resolved.ok) return { ok: false, message: resolved.message };
+  const { byUsername, autoCreated } = resolved;
 
   // e. Upsert upload_batches (staging) + failBatch.
   const staging = await upsertStagingBatch(supabase, {
@@ -761,7 +713,7 @@ async function runCreatorAnalysisIngest(
   const masterById = new Map<string, CreatorMaster>();
   const fileByCreatorId = new Map<string, CreatorAnalysisRow>();
   for (const row of rows) {
-    const master = byUsername.get(row.username.toLowerCase());
+    const master = byUsername.get(normalizeUsername(row.username));
     if (!master) continue; // seharusnya tak terjadi (semua ter-resolve/insert)
     masterById.set(master.id, master);
     fileByCreatorId.set(master.id, row);
