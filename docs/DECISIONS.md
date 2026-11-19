@@ -7,6 +7,28 @@ dari sisi MSDPS. Ringkasan status implementasi tetap di `docs/BUILD_PLAN.md`.
 
 ---
 
+## 2026-11-18 — Fix upload Creator Analysis "username_uniq" + kategori upload Content/Live
+
+**Sumber:** bug report Rizal (CM Lead) 2026-11-13.
+
+- **Akar masalah:** `runCreatorAnalysisIngest` membaca master `mcn_creators` dengan
+  satu select tanpa paging; Supabase memotong di 1000 baris (master live ±2.262).
+  Kreator lama di luar 1000 baris dianggap baru → insert → tabrakan unique index
+  `mcn_creators_platform_username_uniq` (0309). Tidak spesifik kategori Live; Live
+  hanya kebetulan berisi kreator yang di luar 1000 baris pertama.
+- **Fix:** `lib/mcn/creator-match.ts` — baca master per halaman, username dinormalisasi
+  sama di dua sisi (trim, buang "@" depan, lowercase), fallback nama hanya untuk master
+  tanpa username, retry sekali bila insert tetap kena 23505. Test:
+  `scripts/qc_creator_match.mjs` (juga jalan di CI GitHub Actions).
+- **Kategori upload:** form hanya Content (= key `all`, tetap ke
+  `creator_period_summary`/Growth) dan Live (`creator_period_category_summary`).
+  Dining/Accommodation/TTD ditolak sebagai upload baru tapi data lamanya tetap tampil.
+  **Tanpa migrasi.**
+- **Parser:** header dicocokkan lewat alias (mis. "Creator username", "LIVE GMV",
+  "Sales value (Rp)"), "@" di depan username dibuang.
+
+---
+
 ## 2026-11-18 — GMV Video: upload via Storage, kategori, brand dikecualikan (0387)
 
 **Sumber:** laporan Rizal (CM Lead) 14 Nov 2026, sesudah PR #62.
