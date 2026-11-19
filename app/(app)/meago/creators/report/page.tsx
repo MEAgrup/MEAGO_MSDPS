@@ -18,6 +18,7 @@ import {
   type ReportVideoRow,
 } from "@/lib/mcn/creator-monthly-report";
 import { ReportActions } from "./report-actions";
+import { splitExcludedBrands } from "@/lib/mcn/gmv-video-exclusion";
 
 const MONTH_NAMES_ID = [
   "Januari", "Februari", "Maret", "April", "Mei", "Juni",
@@ -83,7 +84,7 @@ export default async function CreatorMonthlyReportPage({
   }
 
   const supabase = await getCachedClient();
-  const [{ data: creatorRaw }, { data: summaryRaw }, { data: catRaw }, { data: videoRaw }] = await Promise.all([
+  const [{ data: creatorRaw }, { data: summaryRaw }, { data: catRaw }, { data: videoRaw }, { data: brandsRaw }] = await Promise.all([
     supabase
       .from("mcn_creators")
       .select("id, code, name, username, owner_cpm_id, niche, creator_level, city")
@@ -105,10 +106,12 @@ export default async function CreatorMonthlyReportPage({
       .lte("period_start", monthEnd),
     supabase
       .from("creator_video_gmv")
-      .select("video_id, video_title, period_start, views, likes, sales_value, orders")
+      .select("video_id, video_title, period_start, views, likes, sales_value, orders, location_name")
       .eq("creator_id", creatorId)
       .gte("period_start", monthStart)
       .lte("period_start", monthEnd),
+    // Brand yang dikecualikan dari GMV Video (0387) — sama dengan /meago/gmv-video.
+    supabase.from("gmv_video_excluded_brands").select("brand_name"),
   ]);
 
   const creator = creatorRaw as Creator | null;
@@ -140,7 +143,10 @@ export default async function CreatorMonthlyReportPage({
     month,
     summary: (summaryRaw as ReportSummaryRow[] | null) ?? [],
     categories: (catRaw as ReportCategoryRow[] | null) ?? [],
-    videos: (videoRaw as ReportVideoRow[] | null) ?? [],
+    videos: splitExcludedBrands(
+      (videoRaw as (ReportVideoRow & { location_name: string | null })[] | null) ?? [],
+      ((brandsRaw as { brand_name: string }[] | null) ?? []).map((b) => b.brand_name)
+    ).kept,
   });
   const t = report.totals;
   const hasCategory = SUB_CATS.some((c) => t.categoryGmv[c.key as GmvSubCategory] !== null);

@@ -21,3 +21,7 @@ jobs:
         run: node scripts/qc_creator_match.mjs
       - name: QC gmv-category + report kreator
         run: node scripts/qc_creator_category_report.mjs
+      - name: QC GMV Video (upload via Storage, file > 2 MB, kategori, brand dikecualikan)
+        run: node scripts/qc_video_gmv_storage.mjs
+      - name: QC GMV Video (format export & template)
+        run: node scripts/qc_video_gmv_ingest.mjs

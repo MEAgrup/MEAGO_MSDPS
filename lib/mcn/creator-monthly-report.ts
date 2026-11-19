@@ -125,16 +125,17 @@ export function buildCreatorMonthlyReport(args: {
     (r) => `${r.category}|${r.period_start}`
   );
 
-  // Video: unik per (video_id, period_start) di DB; tetap di-guard dengan "terakhir menang".
+  // Video: satu video bisa punya BEBERAPA baris per minggu (satu per outlet TikTok GO,
+  // migrasi 0387) — semua baris dijumlah, jumlah video dihitung unik. Brand yang
+  // dikecualikan sudah dibuang pemanggil (lib/mcn/gmv-video-exclusion.ts).
   const monthVideos = args.videos.filter((v) => starts.has(v.period_start));
   const videoByWeek = new Map<string, VideoWeekAgg>();
   const seen = new Set<string>();
   for (const v of monthVideos) {
     const k = `${v.video_id}|${v.period_start}`;
-    if (seen.has(k)) continue;
-    seen.add(k);
     const acc = videoByWeek.get(v.period_start) ?? { videos: 0, views: 0, likes: 0, gmv: 0, orders: 0 };
-    acc.videos += 1;
+    if (!seen.has(k)) acc.videos += 1;
+    seen.add(k);
     acc.views += Number(v.views ?? 0);
     acc.likes += Number(v.likes ?? 0);
     acc.gmv += Number(v.sales_value ?? 0);
@@ -174,6 +175,7 @@ export function buildCreatorMonthlyReport(args: {
 
   // Video terlaris bulan ini: agregat lintas minggu per video_id, urut GMV lalu views.
   const byVideo = new Map<string, TopVideo>();
+  const videoWeekSeen = new Set<string>();
   for (const v of monthVideos) {
     const t = byVideo.get(v.video_id) ?? {
       video_id: v.video_id,
@@ -183,7 +185,9 @@ export function buildCreatorMonthlyReport(args: {
       gmv: 0,
       orders: 0,
     };
-    t.weeks += 1;
+    const wk = `${v.video_id}|${v.period_start}`;
+    if (!videoWeekSeen.has(wk)) t.weeks += 1;
+    videoWeekSeen.add(wk);
     t.views += Number(v.views ?? 0);
     t.gmv += Number(v.sales_value ?? 0);
     t.orders += Number(v.orders ?? 0);
