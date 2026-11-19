@@ -5,7 +5,7 @@
 
 import { useActionState } from "react";
 import { runIngest, type ActionResult } from "@/lib/actions/mcn-ingest";
-import { GMV_CATEGORIES } from "@/lib/mcn/gmv-category";
+import { UPLOAD_CATEGORIES } from "@/lib/mcn/gmv-category";
 
 function Msg({ state }: { state: ActionResult | null }) {
   if (!state) return null;
@@ -29,15 +29,15 @@ export function IngestForm() {
       <input type="hidden" name="source_type" value="tiktok" />
       <label>Kategori export</label>
       <select name="category" defaultValue="all">
-        {GMV_CATEGORIES.map((c) => (
+        {UPLOAD_CATEGORIES.map((c) => (
           <option key={c.key} value={c.key}>
-            {c.key === "all" ? "All (semua kategori — data utama Growth)" : c.label}
+            {c.key === "all" ? "Content (data utama Growth)" : c.label}
           </option>
         ))}
       </select>
       <p className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-        Pilih sesuai filter kategori saat export di TikTok. File kategori (Dining/Accommodation/
-        TTD/LIVE) disimpan terpisah dan tidak mengubah angka All.
+        Pilih sesuai export di TikTok. Content = data utama Growth. File Live disimpan
+        terpisah dan tidak mengubah angka Content.
       </p>
       <label>
         <input type="checkbox" name="force_reprocess" value="1" /> Proses ulang jika file

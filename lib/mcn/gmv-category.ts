@@ -21,11 +21,32 @@ export type GmvSubCategory = Exclude<GmvCategory, "all">;
 
 const KEYS = new Set<string>(GMV_CATEGORIES.map((c) => c.key));
 
+// Pilihan di form upload (permintaan Rizal 2026-11-13): hanya Content & Live.
+//   · Content = export Creator Analysis utama → key "all" (creator_period_summary, data
+//     Growth/perf_drop/portal — jalur lama, tanpa perubahan penyimpanan).
+//   · Live    = export yang difilter LIVE → creator_period_category_summary (0383).
+// Dining/Accommodation/TTD TIDAK lagi bisa diunggah, tapi tetap ada di GMV_CATEGORIES
+// supaya data lama tetap terbaca di CM Workspace & Report Kreator. Tanpa migrasi.
+export const UPLOAD_CATEGORIES = [
+  { key: "all", label: "Content" },
+  { key: "live", label: "Live" },
+] as const satisfies readonly { key: GmvCategory; label: string }[];
+
+const UPLOAD_KEYS = new Set<string>(UPLOAD_CATEGORIES.map((c) => c.key));
+
+export function isUploadCategory(key: GmvCategory): boolean {
+  return UPLOAD_KEYS.has(key);
+}
+
+export function uploadCategoryLabel(key: string): string {
+  return UPLOAD_CATEGORIES.find((c) => c.key === key)?.label ?? gmvCategoryLabel(key);
+}
+
 // Nilai form/query → key kanonik. Kosong → "all" (default jalur lama); tak dikenal → null
 // (caller menolak, bukan diam-diam dianggap "all").
 export function parseGmvCategory(raw: string | null | undefined): GmvCategory | null {
   const v = (raw ?? "").trim().toLowerCase();
-  if (v === "") return "all";
+  if (v === "" || v === "content") return "all"; // "content" = nama upload untuk All
   return KEYS.has(v) ? (v as GmvCategory) : null;
 }
 
