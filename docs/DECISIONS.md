@@ -7,6 +7,53 @@ dari sisi MSDPS. Ringkasan status implementasi tetap di `docs/BUILD_PLAN.md`.
 
 ---
 
+## 2026-11-18 — Fix upload Creator Analysis "username_uniq" + kategori upload Content/Live
+
+**Sumber:** bug report Rizal (CM Lead) 2026-11-13.
+
+- **Akar masalah:** `runCreatorAnalysisIngest` membaca master `mcn_creators` dengan
+  satu select tanpa paging; Supabase memotong di 1000 baris (master live ±2.262).
+  Kreator lama di luar 1000 baris dianggap baru → insert → tabrakan unique index
+  `mcn_creators_platform_username_uniq` (0309). Tidak spesifik kategori Live; Live
+  hanya kebetulan berisi kreator yang di luar 1000 baris pertama.
+- **Fix:** `lib/mcn/creator-match.ts` — baca master per halaman, username dinormalisasi
+  sama di dua sisi (trim, buang "@" depan, lowercase), fallback nama hanya untuk master
+  tanpa username, retry sekali bila insert tetap kena 23505. Test:
+  `scripts/qc_creator_match.mjs` (juga jalan di CI GitHub Actions).
+- **Kategori upload:** form hanya Content (= key `all`, tetap ke
+  `creator_period_summary`/Growth) dan Live (`creator_period_category_summary`).
+  Dining/Accommodation/TTD ditolak sebagai upload baru tapi data lamanya tetap tampil.
+  **Tanpa migrasi.**
+- **Parser:** header dicocokkan lewat alias (mis. "Creator username", "LIVE GMV",
+  "Sales value (Rp)"), "@" di depan username dibuang.
+
+---
+
+## 2026-11-18 — GMV Video: upload via Storage, kategori, brand dikecualikan (0387)
+
+**Sumber:** laporan Rizal (CM Lead) 14 Nov 2026, sesudah PR #62.
+
+- **Upload lewat Supabase Storage.** Export TikTok GO nyata (34 kolom) > 2 MB gagal
+  "unexpected response from server" karena file lewat body server action (batas 2 MB
+  di `next.config.mjs`). Kini browser mengunggah ke bucket privat `gmv-video-uploads`
+  (signed upload URL), server membaca dari Storage lalu menghapus file mentahnya —
+  pola Laporan Merchant. Teks "Tempel dari Excel" juga lewat Storage. Batas body
+  server action **tidak** dinaikkan.
+- **Kategori upload** All / Dining / Accommodation / TTD. All: kategori tiap video dari
+  kolom Industry. Kategori spesifik: baris kategori lain disaring (dilaporkan), file
+  yang sheet Filter-nya kategori lain ditolak, dan upload hanya mengganti data kategori
+  itu (+ baris tanpa kategori). Riwayat bisa difilter per kategori.
+- **Brand dikecualikan** disimpan di tabel `gmv_video_excluded_brands` (bukan hard-code),
+  diedit Lead CM / management di `/meago/gmv-video`. Diterapkan saat laporan dibaca
+  (riwayat GMV Video & Report Kreator Bulanan): video yang Location name-nya memuat nama
+  brand (huruf kecil, a–z0–9) tidak dihitung. Data video tetap tersimpan.
+- **Grain `creator_video_gmv`** menjadi (kreator, video, minggu, outlet): satu post bisa
+  menandai beberapa outlet beda brand/kategori. Baris pecahan untuk outlet yang sama
+  dijumlah, post "Invalid posts" tidak dihitung (konvensi Laporan Merchant 0381).
+  Export v2 (`Industry`, `Current status`, `Creator binding status`) dikenali.
+
+---
+
 ## 2026-11-06 — CM Workspace: GMV per kategori, search kreator, Report Kreator Bulanan otomatis
 
 **Sumber:** permintaan Rizal (CM Lead); ACC owner (Yohan) 2026-11-06.

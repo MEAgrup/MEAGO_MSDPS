@@ -64,28 +64,44 @@ export type ParseCreatorAnalysisResult =
 
 export type WorkbookSheet = { name: string; cells: string[][] };
 
+// Normalisasi header: lowercase, spasi dirapatkan, buang tanda wajib "*" dan akhiran mata
+// uang/satuan dalam kurung ("Sales value (Rp)" → "sales value", "GMV (IDR)" → "gmv").
 function normalizeHeaderKey(raw: string): string {
-  return raw.toLowerCase().trim().replace(/\s+/g, " ");
+  return raw
+    .replace(/\uFEFF/g, "")
+    .toLowerCase()
+    .replace(/\*/g, "")
+    .replace(/\((rp|idr|rupiah|%)\)\s*$/i, "")
+    .trim()
+    .replace(/\s+/g, " ");
 }
 
-// Header sheet Data persis sesuai spesifikasi export — dipetakan by EXACT match (beda
-// dgn parsers.ts:HEADER_ALIASES yg contains/alias ID-EN, di sini formatnya sudah pasti).
-const DATA_FIELD_MAP: Record<string, keyof CreatorAnalysisRow> = {
-  "creator name": "name",
-  "creator id": "username",
-  "binding status": "bindingStatus",
-  "creator city": "city",
-  "creator level": "creatorLevel",
-  "sales value": "salesValue",
-  "orders": "orders",
-  "aov": "aov",
-  "redemption amount": "redemptionAmount",
-  "redeemed orders": "redeemedOrders",
-  "new posts": "newPosts",
-  "posts with sales": "postsWithSales",
-  "live streams": "liveStreams",
-  "valid live streams": "validLiveStreams",
+// Header sheet Data → field. Exact match setelah normalisasi (tidak "contains", supaya
+// "Valid LIVE streams" tidak tertukar dgn "LIVE streams"). Alias mencakup export Creator
+// Analysis TikTok GO tampilan Content (default) maupun yang difilter LIVE — export LIVE
+// memakai kolom yang sama, sebagian ditulis berawalan "LIVE" ("LIVE GMV", "LIVE orders").
+const DATA_FIELD_ALIASES: Record<keyof CreatorAnalysisRow, string[]> = {
+  name: ["creator name", "creator nickname", "nickname"],
+  username: ["creator id", "creator username", "username", "creator handle"],
+  bindingStatus: ["binding status", "creator binding status"],
+  city: ["creator city", "city"],
+  creatorLevel: ["creator level", "level"],
+  salesValue: ["sales value", "gmv", "live gmv", "live sales value"],
+  orders: ["orders", "live orders"],
+  aov: ["aov", "live aov"],
+  redemptionAmount: ["redemption amount", "live redemption amount"],
+  redeemedOrders: ["redeemed orders", "live redeemed orders"],
+  newPosts: ["new posts"],
+  postsWithSales: ["posts with sales"],
+  liveStreams: ["live streams", "lives"],
+  validLiveStreams: ["valid live streams", "valid lives"],
 };
+
+const DATA_FIELD_MAP: Record<string, keyof CreatorAnalysisRow> = Object.fromEntries(
+  (Object.entries(DATA_FIELD_ALIASES) as [keyof CreatorAnalysisRow, string[]][]).flatMap(
+    ([field, aliases]) => aliases.map((a) => [a, field] as const),
+  ),
+);
 
 const NUMERIC_FIELDS = new Set<keyof CreatorAnalysisRow>([
   "salesValue",
@@ -151,9 +167,14 @@ export function parseCreatorAnalysisWorkbook(sheets: WorkbookSheet[]): ParseCrea
 
   // ---- Sheet Data: baris per kreator ----
   const dataHeader = dataSheet.cells[0] ?? [];
-  const fieldByColumn: (keyof CreatorAnalysisRow | null)[] = dataHeader.map(
-    (h) => DATA_FIELD_MAP[normalizeHeaderKey(h)] ?? null,
-  );
+  // Kolom pertama yang cocok menang bila dua header memetakan ke field yang sama.
+  const claimed = new Set<keyof CreatorAnalysisRow>();
+  const fieldByColumn: (keyof CreatorAnalysisRow | null)[] = dataHeader.map((h) => {
+    const f = DATA_FIELD_MAP[normalizeHeaderKey(h ?? "")] ?? null;
+    if (f === null || claimed.has(f)) return null;
+    claimed.add(f);
+    return f;
+  });
   if (!fieldByColumn.includes("username")) {
     return { ok: false, error: 'Sheet Data tidak punya kolom "Creator ID".' };
   }
@@ -177,7 +198,8 @@ export function parseCreatorAnalysisWorkbook(sheets: WorkbookSheet[]): ParseCrea
       if (v !== "") values[field] = v;
     }
 
-    const username = values.username ?? "";
+    // "@heylend" → "heylend" (sama dgn normalizeUsername di creator-match.ts).
+    const username = (values.username ?? "").replace(/^@+/, "").trim();
     if (username === "") {
       skipped.push({ rowIndex, reason: "Baris tanpa Creator ID" });
       continue;
@@ -220,6 +242,9 @@ export function parseCreatorAnalysisWorkbook(sheets: WorkbookSheet[]): ParseCrea
 export function isCreatorAnalysisWorkbook(sheets: WorkbookSheet[]): boolean {
   return sheets.some((s) => {
     const header = (s.cells[0] ?? []).map(normalizeHeaderKey);
-    return header.includes("creator id") && header.includes("sales value");
+    // Video List (Post ID/Video ID) punya Creator ID + Sales value juga — itu format lain.
+    if (header.includes("post id") || header.includes("video id")) return false;
+    const fields = new Set(header.map((h) => DATA_FIELD_MAP[h]).filter(Boolean));
+    return fields.has("username") && fields.has("salesValue");
   });
 }

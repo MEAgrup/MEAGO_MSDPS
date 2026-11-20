@@ -5,6 +5,7 @@
 
 import { formatYMD, isValidCalendarDate, parseYMD, validateW1W5Period } from "./weeks";
 import { parseContentAnalysisWorkbook, isContentAnalysisWorkbook } from "./content-analysis";
+import { normalizeIndustry, type Industry } from "./industry-normalize";
 
 // ---- parsePlainNumber ----
 // "306336120.270811", "0.000000", "1,234.56" (EN-style thousands) → number.
@@ -66,7 +67,16 @@ export type VideoGmvRow = {
   salesValue: number | null;
   orders: number | null;
   conversionRate: number | null;
+  // Outlet/POI TikTok GO (kolom Location ID/name export Content Analysis; opsional di
+  // Template Baku). Dipakai untuk memisahkan baris pecahan post × outlet dan untuk
+  // pengecualian brand (lib/mcn/gmv-video-exclusion.ts).
+  locationId: string | null;
+  locationName: string | null;
+  // Kategori dari kolom Industry/Location industry; null = tidak diketahui (tidak ditebak).
+  category: VideoCategory | null;
 };
+
+export type VideoCategory = "dining" | "accommodation" | "ttd";
 
 export type VideoGmvSkip = { rowIndex: number; reason: string };
 
@@ -77,6 +87,12 @@ export type ParseVideoGmvResult =
       periodEnd: string;
       rows: VideoGmvRow[];
       skipped: VideoGmvSkip[];
+      // Kategori file menurut sheet Filter (kolom Industry), bila ada.
+      fileCategory: VideoCategory | null;
+      // true = baris berulang untuk (video, outlet) yang sama adalah PECAHAN yang harus
+      // dijumlah (export Content Analysis); false = pengulangan data yang sama, baris
+      // terakhir menang (format lama / Template Baku).
+      additiveFragments: boolean;
     }
   | { ok: false; error: string };
 
@@ -102,6 +118,9 @@ const DATA_FIELD_MAP: Record<string, keyof VideoGmvRow> = {
   "video gmv": "salesValue",
   "video orders": "orders",
   "conversion rate (%)": "conversionRate",
+  // Opsional — supaya data Template Baku juga bisa terkena pengecualian brand.
+  "location id": "locationId",
+  "location name": "locationName",
 };
 
 const NUMERIC_FIELDS = new Set<keyof VideoGmvRow>([
@@ -221,6 +240,9 @@ export function parseVideoGmvWorkbook(sheets: WorkbookSheet[]): ParseVideoGmvRes
       salesValue: null,
       orders: null,
       conversionRate: null,
+      locationId: values.locationId ?? null,
+      locationName: values.locationName ?? null,
+      category: null,
     };
 
     // Parse numeric fields
@@ -242,7 +264,7 @@ export function parseVideoGmvWorkbook(sheets: WorkbookSheet[]): ParseVideoGmvRes
     rows.push(row);
   }
 
-  return { ok: true, periodStart, periodEnd, rows, skipped };
+  return { ok: true, periodStart, periodEnd, rows, skipped, fileCategory: null, additiveFragments: false };
 }
 
 // ---- Lightweight format detection (untuk router ingest) ----
@@ -269,11 +291,17 @@ export function parseVideoGmvAny(sheets: WorkbookSheet[]): ParseVideoGmvResult {
     if (!ca.ok) return { ok: false, error: ca.error };
     const w1w5 = validateW1W5Period(ca.windowStart, ca.windowEnd);
     if (!w1w5.ok) return { ok: false, error: w1w5.message };
-    return {
-      ok: true,
-      periodStart: ca.windowStart,
-      periodEnd: ca.windowEnd,
-      rows: ca.rows.map((r) => ({
+    // Hanya post "Valid posts" yang dihitung (konvensi Laporan Merchant 0381 /
+    // compute_metrics.py); post Invalid dilaporkan di skipped, tidak diam-diam dibuang.
+    // Status kosong (export tanpa kolom status) tetap dihitung.
+    const skipped: VideoGmvSkip[] = [...ca.skipped];
+    const rows: VideoGmvRow[] = [];
+    for (const r of ca.rows) {
+      if (r.status === "invalid") {
+        skipped.push({ rowIndex: 0, reason: `Post ${r.postId}: status "${r.statusRaw ?? "Invalid"}" (invalid) — tidak dihitung` });
+        continue;
+      }
+      rows.push({
         username: r.creatorUsername,
         name: r.creatorName ?? r.creatorUsername,
         videoId: r.postId,
@@ -285,8 +313,19 @@ export function parseVideoGmvAny(sheets: WorkbookSheet[]): ParseVideoGmvResult {
         salesValue: r.salesValue,
         orders: r.orders,
         conversionRate: null,
-      })),
-      skipped: ca.skipped,
+        locationId: r.locationId,
+        locationName: r.locationName,
+        category: industryToCategory(r.locationIndustry),
+      });
+    }
+    return {
+      ok: true,
+      periodStart: ca.windowStart,
+      periodEnd: ca.windowEnd,
+      rows,
+      skipped,
+      fileCategory: industryToCategory(ca.industry),
+      additiveFragments: true,
     };
   }
   return {
@@ -313,6 +352,8 @@ export const VIDEO_GMV_TEMPLATE_HEADERS = [
   "Video GMV",
   "Video Orders",
   "Conversion Rate (%)",
+  "Location ID",
+  "Location Name",
 ] as const;
 
 // Isi workbook template (pure — penulisan file .xlsx dilakukan komponen client).
@@ -329,7 +370,7 @@ export function buildVideoGmvTemplateSheets(): { name: string; cells: (string | 
       name: "Data",
       cells: [
         [...VIDEO_GMV_TEMPLATE_HEADERS],
-        ["username_kreator", "Nama Kreator", "7430000000000000001", "Judul video", 1200, 80, 5, 3, 1500000, 4, 0.33],
+        ["username_kreator", "Nama Kreator", "7430000000000000001", "Judul video", 1200, 80, 5, 3, 1500000, 4, 0.33, "4220001", "Nama Brand - Outlet"],
       ],
     },
     {
@@ -339,7 +380,8 @@ export function buildVideoGmvTemplateSheets(): { name: string; cells: (string | 
         [""],
         ["Sheet Filter: isi Start date & End date format YYYYMMDD, harus tepat satu window W1–W5 (1–7, 8–14, 15–21, 22–28, 29–akhir bulan)."],
         ["Sheet Data: satu baris per video. Wajib: Creator ID (username TikTok) dan Video ID. Video GMV = angka polos tanpa Rp/titik ribuan."],
-        ["Kolom lain boleh dikosongkan. Jangan ubah nama kolom maupun nama sheet."],
+        ["Kolom lain boleh dikosongkan. Location ID/Name diisi bila ada — dipakai untuk mengecualikan brand dari GMV Video."],
+        ["Kategori dipilih di form upload (All/Dining/Accommodation/TTD). Jangan ubah nama kolom maupun nama sheet."],
         ["Hapus baris contoh sebelum diunggah."],
       ],
     },
@@ -378,3 +420,113 @@ export function pastedTextToSheets(
     ],
   };
 }
+
+// ---- Kategori upload ---------------------------------------------------------------
+// Pilihan dropdown upload. "all" = file berisi semua kategori; kategori tiap baris
+// diambil dari kolom Industry. Kunci sama dengan lib/mcn/gmv-category.ts (tanpa LIVE —
+// export Video List tidak berisi LIVE).
+export const VIDEO_UPLOAD_CATEGORIES = [
+  { key: "all", label: "All (semua kategori)" },
+  { key: "dining", label: "Dining" },
+  { key: "accommodation", label: "Accommodation" },
+  { key: "ttd", label: "Things to Do (TTD)" },
+] as const;
+export type VideoUploadCategory = (typeof VIDEO_UPLOAD_CATEGORIES)[number]["key"];
+
+const CATEGORY_LABEL: Record<VideoCategory, string> = {
+  dining: "Dining",
+  accommodation: "Accommodation",
+  ttd: "Things to Do (TTD)",
+};
+
+export function videoCategoryLabel(c: VideoCategory | null): string {
+  return c ? CATEGORY_LABEL[c] : "Tanpa kategori";
+}
+
+export function industryToCategory(i: Industry | string | null | undefined): VideoCategory | null {
+  const canon = typeof i === "string" ? normalizeIndustry(i) : null;
+  if (canon === "Dining") return "dining";
+  if (canon === "Accommodation") return "accommodation";
+  if (canon === "Things to Do") return "ttd";
+  return null;
+}
+
+export function parseVideoUploadCategory(raw: string | null | undefined): VideoUploadCategory | null {
+  const v = (raw ?? "").trim().toLowerCase() || "all";
+  return VIDEO_UPLOAD_CATEGORIES.some((c) => c.key === v) ? (v as VideoUploadCategory) : null;
+}
+
+// Terapkan pilihan kategori upload. Kategori spesifik: baris yang industrinya kategori
+// LAIN disaring (dilaporkan), baris tanpa industri mengikuti pilihan. File yang menurut
+// sheet Filter-nya kategori lain ditolak (salah pilih / salah file).
+export function applyUploadCategory(
+  parsed: { rows: VideoGmvRow[]; skipped: VideoGmvSkip[]; fileCategory: VideoCategory | null },
+  choice: string
+): { ok: true; rows: VideoGmvRow[]; skipped: VideoGmvSkip[] } | { ok: false; error: string } {
+  const cat = parseVideoUploadCategory(choice);
+  if (cat === null) return { ok: false, error: `Kategori upload tidak dikenal: "${choice}".` };
+  if (cat === "all") return { ok: true, rows: parsed.rows, skipped: parsed.skipped };
+  if (parsed.fileCategory !== null && parsed.fileCategory !== cat) {
+    return {
+      ok: false,
+      error:
+        `File ini export kategori ${videoCategoryLabel(parsed.fileCategory)} (sheet Filter), ` +
+        `tapi yang dipilih ${videoCategoryLabel(cat)}. Pilih kategori yang sesuai atau "All".`,
+    };
+  }
+  const rows: VideoGmvRow[] = [];
+  const skipped = [...parsed.skipped];
+  let other = 0;
+  const otherLabels = new Set<string>();
+  for (const r of parsed.rows) {
+    if (r.category !== null && r.category !== cat) {
+      other++;
+      otherLabels.add(videoCategoryLabel(r.category));
+      continue;
+    }
+    rows.push({ ...r, category: cat });
+  }
+  if (other > 0) {
+    skipped.push({
+      rowIndex: 0,
+      reason: `${other} baris kategori ${[...otherLabels].join("/")} disaring (upload dipilih ${videoCategoryLabel(cat)})`,
+    });
+  }
+  return { ok: true, rows, skipped };
+}
+
+// ---- Agregasi baris per (kreator, video, outlet) -----------------------------------
+// Export Content Analysis memecah satu post menjadi beberapa baris (per outlet, kadang
+// berulang untuk outlet yang sama). Baris (kreator, video, outlet) yang sama DIJUMLAH bila
+// `additive` (konvensi Laporan Merchant); untuk format lama baris terakhir menang.
+// Beda outlet tetap baris terpisah supaya kategori & pengecualian brand per outlet benar.
+export function aggregateVideoRows(rows: VideoGmvRow[], additive: boolean): { rows: VideoGmvRow[]; merged: number } {
+  const byKey = new Map<string, VideoGmvRow>();
+  let merged = 0;
+  const add = (a: number | null, b: number | null) => (a === null && b === null ? null : (a ?? 0) + (b ?? 0));
+  for (const r of rows) {
+    const key = `${r.username.toLowerCase()}|${r.videoId}|${r.locationId ?? ""}`;
+    const prev = byKey.get(key);
+    if (!prev) {
+      byKey.set(key, { ...r });
+      continue;
+    }
+    merged++;
+    if (!additive) {
+      byKey.set(key, { ...r });
+      continue;
+    }
+    prev.views = add(prev.views, r.views);
+    prev.likes = add(prev.likes, r.likes);
+    prev.comments = add(prev.comments, r.comments);
+    prev.shares = add(prev.shares, r.shares);
+    prev.salesValue = add(prev.salesValue, r.salesValue);
+    prev.orders = add(prev.orders, r.orders);
+    if (!prev.videoTitle && r.videoTitle) prev.videoTitle = r.videoTitle;
+    if (!prev.locationName && r.locationName) prev.locationName = r.locationName;
+  }
+  return { rows: [...byKey.values()], merged };
+}
+
+// Server membaca file dari Storage sebagai buffer — lihat lib/mcn/file-read.ts
+// readWorkbookSheetsFromBuffer dan lib/actions/video-ingest.ts.
