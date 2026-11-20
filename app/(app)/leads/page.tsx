@@ -1,6 +1,7 @@
 import { redirect } from "next/navigation";
 import { getCachedClient, getSessionUser, getEmployee } from "@/lib/supabase/server";
 import { NewLeadModal } from "./forms";
+import { ImportLeadsModal } from "./import";
 import { PoolLeadSection, type PoolLead } from "./pool";
 import { BRAND_CATEGORIES, WEBSITE_LEAD_SOURCE, isDealStatus, type BrandCategory } from "@/lib/leads/intake";
 import type { BusinessTypeOptions } from "./intake-fields";
@@ -94,7 +95,12 @@ export default async function LeadsPage() {
             menang, sisanya otomatis [Closed - Kalah Kompetisi].
           </p>
         </div>
-        {canManage && <NewLeadModal bdOptions={bdOptions} businessTypeOptions={businessTypeOptions} />}
+        {canManage && (
+          <div className="actions-row">
+            <ImportLeadsModal bdOptions={bdOptions} businessTypeOptions={businessTypeOptions} />
+            <NewLeadModal bdOptions={bdOptions} businessTypeOptions={businessTypeOptions} />
+          </div>
+        )}
       </div>
 
       <div className="stats">
