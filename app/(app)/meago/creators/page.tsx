@@ -1,7 +1,9 @@
+import Link from "next/link";
 import { redirect } from "next/navigation";
 import { getSessionUser, getEmployee, getCachedClient } from "@/lib/supabase/server";
 import { tanggal } from "@/lib/format";
 import { formatYMD } from "@/lib/mcn/weeks";
+import { usernameIlikePattern } from "@/lib/mcn/gmv-category";
 import { AssignOwnerRow, BudgetCapRow, PortalAccountRow, ProfileRow, RosterToggleRow } from "./forms";
 import { UploadReportForm, DeleteReportButton } from "./report-forms";
 import { createAdminClient } from "@/lib/supabase/admin";
@@ -149,7 +151,7 @@ type ReportRow = { id: string; mcn_creator_id: string; title: string; created_at
 export default async function McnCreatorsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ akun?: string }>;
+  searchParams: Promise<{ akun?: string; q?: string }>;
 }) {
   const user = await getSessionUser();
   if (!user) redirect("/login");
@@ -197,26 +199,43 @@ export default async function McnCreatorsPage({
         .limit(30)
     : Promise.resolve({ data: [] as ReportRow[] });
 
+  const CREATOR_COLUMNS =
+    "id, code, name, platform, username, city, niche, jenis_creator, creator_level, binding_status, status, status_kontrak, gmv, gmv_live, gmv_video, commission_share, owner_cpm_id, live_roster, ads_budget_cap, notes, top_niches, auth_user_id, created_at, status_changed_by, status_changed_at";
+
+  // Search username tabel Master Kreator (?q=) — difilter di DATABASE (ILIKE, tidak
+  // case-sensitive) lewat client user yang sama, jadi RLS mcn_creators tetap berlaku.
+  // Hanya tabel Master Kreator yang tersaring; card lain tetap memakai roster penuh.
+  const q = (sp.q ?? "").trim().slice(0, 100);
+  const usernamePattern = usernameIlikePattern(q);
+  const masterSearchQuery = usernamePattern
+    ? supabase
+        .from("mcn_creators")
+        .select(CREATOR_COLUMNS)
+        .ilike("username", usernamePattern)
+        .order("name", { ascending: true })
+    : Promise.resolve({ data: null });
+
   // Stage 1: query yang saling independen di-fetch paralel (satu round-trip).
   const [
     { data: creatorsRaw },
     { data: emps },
     { data: cmEmpsRaw },
     { data: reportsRaw },
+    { data: masterSearchRaw },
   ] = await Promise.all([
-    supabase
-      .from("mcn_creators")
-      .select(
-        "id, code, name, platform, username, city, niche, jenis_creator, creator_level, binding_status, status, status_kontrak, gmv, gmv_live, gmv_video, commission_share, owner_cpm_id, live_roster, ads_budget_cap, notes, top_niches, auth_user_id, created_at, status_changed_by, status_changed_at"
-      )
-      .order("name", { ascending: true }),
+    supabase.from("mcn_creators").select(CREATOR_COLUMNS).order("name", { ascending: true }),
     supabase.from("employees").select("id, full_name"),
     cmEmployeesQuery,
     reportsQuery,
+    masterSearchQuery,
   ]);
 
   const creators = (creatorsRaw as Creator[] | null) ?? [];
-  const creatorIds = creators.map((c) => c.id);
+  const masterCreators = usernamePattern
+    ? ((masterSearchRaw as Creator[] | null) ?? [])
+    : creators;
+  // Rata-rata 3 bulan hanya dipakai tabel Master Kreator → cukup utk baris yang tampil.
+  const creatorIds = masterCreators.map((c) => c.id);
 
   // Card "Akun Portal Kreator" TIDAK boleh merender seluruh roster. Sejak impor
   // 2026-09-03 production punya 2.250 kreator, dan tiap baris tanpa akun merender
@@ -324,12 +343,12 @@ export default async function McnCreatorsPage({
       arr.push(r);
       byCreator.set(r.mcn_creator_id, arr);
     }
-    for (const c of creators) {
+    for (const c of masterCreators) {
       averagesByCreator.set(c.id, build3MonthAverages(byCreator.get(c.id) ?? []));
     }
   }
 
-  const masterRows: MasterCreatorRow[] = creators.map((c) => {
+  const masterRows: MasterCreatorRow[] = masterCreators.map((c) => {
     const avg = averagesByCreator.get(c.id) ?? EMPTY_AVERAGES;
     const binding = c.binding_status ? BINDING_BADGE[c.binding_status] : null;
     return {
@@ -366,7 +385,41 @@ export default async function McnCreatorsPage({
 
       <div className="card">
         <h2>Master Kreator ({creators.length})</h2>
-        <MasterCreatorsTable rows={masterRows} cmEmployees={cmEmployees} canManageOps={canManageOps} />
+        <form
+          method="get"
+          action="/meago/creators"
+          style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", margin: "0 0 12px" }}
+        >
+          {akunQuery && <input type="hidden" name="akun" value={akunQuery} />}
+          <input
+            type="search"
+            name="q"
+            defaultValue={q}
+            placeholder="Cari username kreator…"
+            aria-label="Cari username kreator di Master Kreator"
+            style={{ maxWidth: 320 }}
+          />
+          <button type="submit" className="sm">
+            Cari
+          </button>
+          {q && (
+            <Link
+              className="sm"
+              href={akunQuery ? `/meago/creators?akun=${encodeURIComponent(akunQuery)}` : "/meago/creators"}
+            >
+              Reset
+            </Link>
+          )}
+          {usernamePattern && (
+            <span className="muted">{masterCreators.length.toLocaleString("id-ID")} kreator cocok</span>
+          )}
+        </form>
+        <MasterCreatorsTable
+          rows={masterRows}
+          cmEmployees={cmEmployees}
+          canManageOps={canManageOps}
+          searchQuery={usernamePattern ? q : ""}
+        />
       </div>
 
       {canAssignOwner && (
@@ -427,6 +480,7 @@ export default async function McnCreatorsPage({
             punya akun selalu tampil di bawah.
           </p>
           <form method="get" style={{ display: "flex", gap: 8, margin: "0 0 12px" }}>
+            {q && <input type="hidden" name="q" value={q} />}
             <input
               type="search"
               name="akun"

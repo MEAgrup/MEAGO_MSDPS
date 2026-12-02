@@ -67,6 +67,16 @@ export function matchesCreatorSearch(
   );
 }
 
+// Pola ILIKE untuk search username SISI SERVER (Master Kreator) — normalisasi sama dgn
+// matchesCreatorSearch: trim, "@" di depan diabaikan, maks 100 karakter. Wildcard LIKE
+// (% _ \) di-escape supaya diperlakukan literal; "*" dibuang karena PostgREST
+// menerjemahkannya jadi "%". q kosong → null (tanpa filter).
+export function usernameIlikePattern(q: string | null | undefined): string | null {
+  const needle = (q ?? "").trim().slice(0, 100).replace(/^@+/, "").replace(/\*/g, "");
+  if (needle === "") return null;
+  return `%${needle.replace(/[\\%_]/g, "\\$&")}%`;
+}
+
 // Total GMV satu kategori untuk sekumpulan baris (banyak kreator × minggu). Dedupe per
 // (kreator, period_start) — created_at terbaru menang — lalu dijumlah. null bila tidak ada
 // satu pun nilai (null ≠ 0: kategori belum diunggah beda dengan GMV nol).
