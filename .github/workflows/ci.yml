@@ -19,6 +19,8 @@ jobs:
         run: npx tsc --noEmit -p .
       - name: QC creator matching (bug username_uniq >1000 kreator)
         run: node scripts/qc_creator_match.mjs
+      - name: QC Creator Analysis cleanup (Bad Request .in() ribuan kreator, upload ulang)
+        run: node scripts/qc_creator_analysis_cleanup.mjs
       - name: QC gmv-category + report kreator
         run: node scripts/qc_creator_category_report.mjs
       - name: QC GMV Video (upload via Storage, file > 2 MB, kategori, brand dikecualikan)
