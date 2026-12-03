@@ -1,5 +1,5 @@
 // QC lib GMV per kategori + Report Kreator Bulanan (migrasi 0383):
-//   lib/mcn/gmv-category.ts          — parseGmvCategory, matchesCreatorSearch, sumCategoryGmv
+//   lib/mcn/gmv-category.ts          — parseGmvCategory, matchesCreatorSearch, usernameIlikePattern, sumCategoryGmv
 //   lib/mcn/creator-monthly-report.ts — buildCreatorMonthlyReport
 //
 // Pakai: node scripts/qc_creator_category_report.mjs
@@ -66,6 +66,17 @@ eq("kode", cat.matchesCreatorSearch(c, "mcr-0042"), true);
 eq("tidak cocok", cat.matchesCreatorSearch(c, "budi"), false);
 eq("username null aman", cat.matchesCreatorSearch({ name: "A", code: null, username: null }, "a"), true);
 eq("username tersimpan pakai @", cat.matchesCreatorSearch({ name: "X", code: null, username: "@udin" }, "udin"), true);
+
+// ---- usernameIlikePattern (search server-side Master Kreator) ---------------
+eq("ilike: kosong → null", cat.usernameIlikePattern(""), null);
+eq("ilike: spasi saja → null", cat.usernameIlikePattern("   "), null);
+eq("ilike: undefined → null", cat.usernameIlikePattern(undefined), null);
+eq("ilike: sebagian username", cat.usernameIlikePattern(" eyle "), "%eyle%");
+eq("ilike: @ di depan diabaikan, case dipertahankan (ILIKE)", cat.usernameIlikePattern("@HeyLend"), "%HeyLend%");
+eq("ilike: hanya @ → null", cat.usernameIlikePattern("@@"), null);
+eq("ilike: wildcard di-escape", cat.usernameIlikePattern("a_b%c\\d"), "%a\\_b\\%c\\\\d%");
+eq("ilike: * dibuang", cat.usernameIlikePattern("ud*in"), "%udin%");
+eq("ilike: maks 100 karakter", cat.usernameIlikePattern("x".repeat(150)).length, 102);
 
 // ---- sumCategoryGmv ---------------------------------------------------------
 eq("tanpa baris → null", cat.sumCategoryGmv([]), null);

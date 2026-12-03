@@ -8,6 +8,7 @@ type CmOption = { id: string; full_name: string; rank: string };
 
 // Baris flat siap-render — nilai rata-rata & label CM sudah dihitung di server
 // (page.tsx), tabel ini murni tampilan (sort + paginasi), tidak query apa pun.
+// Search username (?q=) sudah difilter di server; `rows` = hasil filter tsb.
 export type MasterCreatorRow = {
   id: string;
   code: string | null;
@@ -120,15 +121,24 @@ export function MasterCreatorsTable({
   rows,
   cmEmployees,
   canManageOps,
+  searchQuery = "",
 }: {
   rows: MasterCreatorRow[];
   cmEmployees: CmOption[];
   canManageOps: boolean;
+  searchQuery?: string;
 }) {
   const [sortKey, setSortKey] = useState<SortKey>("name");
   const [sortDir, setSortDir] = useState<SortDir>("asc");
   const [pageSize, setPageSize] = useState<(typeof PAGE_SIZES)[number]>(10);
   const [page, setPage] = useState(1);
+
+  // Search baru → kembali ke halaman 1 (urutan & ukuran halaman dipertahankan).
+  const [prevSearch, setPrevSearch] = useState(searchQuery);
+  if (prevSearch !== searchQuery) {
+    setPrevSearch(searchQuery);
+    setPage(1);
+  }
 
   const sorted = useMemo(() => {
     const col = COLUMNS.find((c) => c.key === sortKey);
@@ -253,7 +263,9 @@ export function MasterCreatorsTable({
             {pageRows.length === 0 && (
               <tr>
                 <td colSpan={colSpan} className="muted">
-                  Belum ada kreator terdaftar.
+                  {searchQuery
+                    ? `Tidak ada kreator dengan username cocok "${searchQuery}".`
+                    : "Belum ada kreator terdaftar."}
                 </td>
               </tr>
             )}
