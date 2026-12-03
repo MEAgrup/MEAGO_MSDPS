@@ -26,6 +26,9 @@ dari sisi MSDPS. Ringkasan status implementasi tetap di `docs/BUILD_PLAN.md`.
   count 531 → 7 ms. Insert sudah batch 500 & delete per 100 kreator (tidak diubah).
 - **Test:** `scripts/qc_video_gmv_limits.mjs` (CI), `scripts/test_gmv_video_0389.sql`
   (lokal, pg_test_reset). **Migrasi 0389 belum di-apply ke production.**
+
+---
+
 ## 2026-12-02 — Fix upload Creator Analysis "Gagal membersihkan …: Bad Request"
 
 **Sumber:** bug report Rizal (CM Lead) 2026-12-01 — gagal sejak 25 Nov, kategori Live
