@@ -27,3 +27,5 @@ jobs:
         run: node scripts/qc_video_gmv_storage.mjs
       - name: QC GMV Video (format export & template)
         run: node scripts/qc_video_gmv_ingest.mjs
+      - name: QC GMV Video (numeric overflow, angka besar, file banyak baris)
+        run: node scripts/qc_video_gmv_limits.mjs

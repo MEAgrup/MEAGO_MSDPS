@@ -9,6 +9,7 @@ import {
   pastedTextToSheets,
   applyUploadCategory,
   aggregateVideoRows,
+  checkVideoRowLimits,
   parseVideoUploadCategory,
   videoCategoryLabel,
   type WorkbookSheet,
@@ -391,9 +392,13 @@ export async function runVideoGmvIngest(
   const { periodStart, periodEnd } = parsed;
   const cat = applyUploadCategory(parsed, category);
   if (!cat.ok) return { ok: false, message: cat.error };
-  const skipped = cat.skipped;
   const rawRowCount = cat.rows.length;
-  const { rows, merged: mergedCount } = aggregateVideoRows(cat.rows, parsed.additiveFragments);
+  const { rows: aggRows, merged: mergedCount } = aggregateVideoRows(cat.rows, parsed.additiveFragments);
+  // Nilai di luar kapasitas kolom (sesudah pecahan dijumlah) dilewati & dilaporkan,
+  // bukan menggagalkan seluruh upload dengan "numeric field overflow".
+  const limited = checkVideoRowLimits(aggRows);
+  const rows = limited.rows;
+  const skipped = [...limited.skipped, ...cat.skipped];
   if (rows.length === 0) {
     return { ok: false, message: `Tidak ada baris video yang bisa diproses. ${skipped.length} baris dilewati.` };
   }

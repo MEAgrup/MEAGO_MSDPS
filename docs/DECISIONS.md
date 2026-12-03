@@ -7,6 +7,28 @@ dari sisi MSDPS. Ringkasan status implementasi tetap di `docs/BUILD_PLAN.md`.
 
 ---
 
+## 2026-12-02 — Fix upload & riwayat GMV Video: "numeric field overflow" & "statement timeout" (0389)
+
+**Sumber:** bug report Rizal (CM Lead) 2026-12-01.
+
+- **Overflow (Template Baku):** `parsePlainNumber` membuang semua koma, jadi angka format
+  Indonesia `306336120,270811` (koma desimal) terbaca 306.336.120.270.811 → melewati
+  `sales_value numeric(15,2)`; satu sel seperti itu menggagalkan seluruh upload. Fix:
+  koma desimal & titik ribuan ID dikenali (format EN lama tetap), dan
+  `checkVideoRowLimits` melewati + melaporkan baris di luar kapasitas kolom (sesudah
+  pecahan dijumlah) alih-alih gagal total. Skema kolom TIDAK dilebarkan.
+- **Timeout (export TikTok GO & halaman Riwayat):** policy `cvg_*` (0317) memanggil
+  `is_od()/is_director()/auth_division()` (security definer) PER BARIS — sama dengan
+  kasus 0384. Riwayat membaca s/d 60.000 baris per halaman 1.000; tiap halaman
+  menyaring & mengurutkan seluruh tabel lewat RLS per baris. Migrasi **0389**: bungkus
+  `(select …)` (initPlan, sekali per query; arti policy tetap) + index
+  `(period_start desc, id)`. Uji lokal 60.000 baris: halaman terdalam 553 → 35 ms,
+  count 531 → 7 ms. Insert sudah batch 500 & delete per 100 kreator (tidak diubah).
+- **Test:** `scripts/qc_video_gmv_limits.mjs` (CI), `scripts/test_gmv_video_0389.sql`
+  (lokal, pg_test_reset). **Migrasi 0389 belum di-apply ke production.**
+
+---
+
 ## 2026-12-02 — Fix upload Creator Analysis "Gagal membersihkan …: Bad Request"
 
 **Sumber:** bug report Rizal (CM Lead) 2026-12-01 — gagal sejak 25 Nov, kategori Live
