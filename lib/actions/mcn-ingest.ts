@@ -31,6 +31,11 @@ import {
   type GmvSubCategory,
 } from "@/lib/mcn/gmv-category";
 import { buildMonthlyAverages, type AverageRow } from "@/lib/mcn/weeks";
+import { runInChunks, selectInChunks } from "@/lib/mcn/chunked-in";
+
+// Histori mingguan per kreator bisa puluhan baris (retensi ±26 minggu) — potongan kecil
+// supaya tiap request tetap di bawah batas max-rows 1.000.
+const HIST_CHUNK = 25;
 
 export type ActionResult = { ok: boolean; message: string };
 
@@ -550,13 +555,12 @@ export async function runIngest(
 
   // 9. Replace scoped per (creator × minggu): delete SEMUA batch pada period_start ini
   //    lalu insert batch besar per tabel.
+  //    id dipecah per potongan — filter .in() ribuan UUID melewati batas URL (400).
   for (const table of ["creator_period_summary", "creator_subcat_segment_gmv", "creator_top_products"]) {
-    const { error: dErr } = await supabase
-      .from(table)
-      .delete()
-      .in("mcn_creator_id", ids)
-      .eq("period_start", periodStart);
-    if (dErr) return failBatch(`Gagal membersihkan ${table}: ${dErr.message}`);
+    const dErr = await runInChunks(ids, (part) =>
+      supabase.from(table).delete().in("mcn_creator_id", part).eq("period_start", periodStart)
+    );
+    if (dErr) return failBatch(`Gagal membersihkan ${table}: ${dErr}`);
   }
   if (summaryRows.length > 0) {
     const { error } = await supabase.from("creator_period_summary").insert(summaryRows);
@@ -757,12 +761,11 @@ async function runCreatorAnalysisIngest(
     };
   });
 
-  const { error: dErr } = await supabase
-    .from("creator_period_summary")
-    .delete()
-    .in("mcn_creator_id", ids)
-    .eq("period_start", periodStart);
-  if (dErr) return failBatch(`Gagal membersihkan summary: ${dErr.message}`);
+  // id dipecah per potongan — filter .in() ribuan UUID melewati batas URL (bug 2026-12-01).
+  const dErr = await runInChunks(ids, (part) =>
+    supabase.from("creator_period_summary").delete().in("mcn_creator_id", part).eq("period_start", periodStart)
+  );
+  if (dErr) return failBatch(`Gagal membersihkan summary: ${dErr}`);
   if (summaryRows.length > 0) {
     const { error } = await supabase.from("creator_period_summary").insert(summaryRows);
     if (error) return failBatch(`Gagal menulis summary: ${error.message}`);
@@ -772,12 +775,14 @@ async function runCreatorAnalysisIngest(
   //      Best-effort — kegagalan sync/alert tak menggagalkan ingest inti yang sudah tertulis.
   let bindingLostNew = 0;
   try {
-    const { data: openBindingRaw } = await supabase
-      .from("platform_alerts")
-      .select("id, mcn_creator_id")
-      .eq("alert_type", "binding_lost")
-      .eq("resolved", false)
-      .in("mcn_creator_id", ids);
+    const { data: openBindingRaw } = await selectInChunks<{ id: string; mcn_creator_id: string }>(ids, (part) =>
+      supabase
+        .from("platform_alerts")
+        .select("id, mcn_creator_id")
+        .eq("alert_type", "binding_lost")
+        .eq("resolved", false)
+        .in("mcn_creator_id", part)
+    );
     const openBindingByCreator = new Map<string, string>();
     for (const a of openBindingRaw ?? []) openBindingByCreator.set(a.mcn_creator_id as string, a.id as string);
 
@@ -935,13 +940,16 @@ async function finishCategoryIngest(
     };
   });
 
-  const { error: dErr } = await supabase
-    .from("creator_period_category_summary")
-    .delete()
-    .in("mcn_creator_id", a.ids)
-    .eq("category", a.category)
-    .eq("period_start", a.periodStart);
-  if (dErr) return a.failBatch(`Gagal membersihkan data kategori ${label}: ${dErr.message}`);
+  // id dipecah per potongan — filter .in() ribuan UUID melewati batas URL (bug 2026-12-01).
+  const dErr = await runInChunks(a.ids, (part) =>
+    supabase
+      .from("creator_period_category_summary")
+      .delete()
+      .in("mcn_creator_id", part)
+      .eq("category", a.category)
+      .eq("period_start", a.periodStart)
+  );
+  if (dErr) return a.failBatch(`Gagal membersihkan data kategori ${label}: ${dErr}`);
   const { error: iErr } = await supabase.from("creator_period_category_summary").insert(catRows);
   if (iErr) return a.failBatch(`Gagal menulis data kategori ${label}: ${iErr.message}`);
 
@@ -976,26 +984,31 @@ async function autoFillGmvAndPerfDrop(
   ids: string[],
   perfDrop: number
 ): Promise<void> {
-  const { data: histAllRaw } = await supabase
-    .from("creator_period_summary")
-    .select("mcn_creator_id, period_start, created_at, affiliate_gmv, affiliate_live_gmv, affiliate_video_gmv")
-    .in("mcn_creator_id", ids);
-  const histAll = (histAllRaw ?? []) as HistRow[];
+  const { data: histAll } = await selectInChunks<HistRow>(
+    ids,
+    (part) =>
+      supabase
+        .from("creator_period_summary")
+        .select("mcn_creator_id, period_start, created_at, affiliate_gmv, affiliate_live_gmv, affiliate_video_gmv")
+        .in("mcn_creator_id", part),
+    HIST_CHUNK
+  );
 
-  const { data: fileCreatorsRaw } = await supabase
-    .from("mcn_creators")
-    .select("id, owner_cpm_id, gmv, gmv_live, gmv_video")
-    .in("id", ids);
+  const { data: fileCreatorsRaw } = await selectInChunks<Record<string, unknown>>(ids, (part) =>
+    supabase.from("mcn_creators").select("id, owner_cpm_id, gmv, gmv_live, gmv_video").in("id", part)
+  );
   const fileCreators = new Map<string, Record<string, unknown>>(
     (fileCreatorsRaw ?? []).map((c) => [c.id as string, c as Record<string, unknown>])
   );
 
-  const { data: openAlertsRaw } = await supabase
-    .from("platform_alerts")
-    .select("id, mcn_creator_id")
-    .eq("alert_type", "perf_drop")
-    .eq("resolved", false)
-    .in("mcn_creator_id", ids);
+  const { data: openAlertsRaw } = await selectInChunks<{ id: string; mcn_creator_id: string }>(ids, (part) =>
+    supabase
+      .from("platform_alerts")
+      .select("id, mcn_creator_id")
+      .eq("alert_type", "perf_drop")
+      .eq("resolved", false)
+      .in("mcn_creator_id", part)
+  );
   const openAlertByCreator = new Map<string, string>();
   for (const a of openAlertsRaw ?? []) openAlertByCreator.set(a.mcn_creator_id as string, a.id as string);
 
@@ -1063,22 +1076,25 @@ async function autoFillGmvAndPerfDrop(
 // Auto-fill niche/top_niches (ranking GMV category_l2) + jenis_creator (rasio live:video).
 // HANYA jalur legacy (report performa) — format Creator Analysis tak mengisi field ini.
 async function autoFillNicheJenis(supabase: SupabaseClient, ids: string[]): Promise<void> {
-  const { data: histAllRaw } = await supabase
-    .from("creator_period_summary")
-    .select("mcn_creator_id, period_start, created_at, affiliate_gmv, affiliate_live_gmv, affiliate_video_gmv")
-    .in("mcn_creator_id", ids);
-  const histAll = (histAllRaw ?? []) as HistRow[];
+  const { data: histAll } = await selectInChunks<HistRow>(
+    ids,
+    (part) =>
+      supabase
+        .from("creator_period_summary")
+        .select("mcn_creator_id, period_start, created_at, affiliate_gmv, affiliate_live_gmv, affiliate_video_gmv")
+        .in("mcn_creator_id", part),
+    HIST_CHUNK
+  );
 
-  const { data: subAllRaw } = await supabase
-    .from("creator_subcat_segment_gmv")
-    .select("mcn_creator_id, category_l2, gmv")
-    .in("mcn_creator_id", ids);
-  const subAll = (subAllRaw ?? []) as { mcn_creator_id: string; category_l2: string | null; gmv: number | null }[];
+  const { data: subAll } = await selectInChunks<{ mcn_creator_id: string; category_l2: string | null; gmv: number | null }>(
+    ids,
+    (part) => supabase.from("creator_subcat_segment_gmv").select("mcn_creator_id, category_l2, gmv").in("mcn_creator_id", part),
+    HIST_CHUNK
+  );
 
-  const { data: fileCreatorsRaw } = await supabase
-    .from("mcn_creators")
-    .select("id, niche, jenis_creator, top_niches")
-    .in("id", ids);
+  const { data: fileCreatorsRaw } = await selectInChunks<Record<string, unknown>>(ids, (part) =>
+    supabase.from("mcn_creators").select("id, niche, jenis_creator, top_niches").in("id", part)
+  );
   const fileCreators = new Map<string, Record<string, unknown>>(
     (fileCreatorsRaw ?? []).map((c) => [c.id as string, c as Record<string, unknown>])
   );

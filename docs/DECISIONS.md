@@ -7,6 +7,27 @@ dari sisi MSDPS. Ringkasan status implementasi tetap di `docs/BUILD_PLAN.md`.
 
 ---
 
+## 2026-12-02 — Fix upload Creator Analysis "Gagal membersihkan …: Bad Request"
+
+**Sumber:** bug report Rizal (CM Lead) 2026-12-01 — gagal sejak 25 Nov, kategori Live
+("Gagal membersihkan data kategori Live: Bad Request") dan Content ("Gagal membersihkan
+summary").
+
+- **Akar masalah:** langkah bersihkan minggu lama (delete-then-insert) memakai satu
+  `.delete().in("mcn_creator_id", ids)`. PostgREST membawa filter `.in()` di URL; sejak
+  fix #71 semua kreator file ter-resolve, jadi ribuan UUID masuk satu URL → melewati
+  batas gateway → 400 Bad Request (badan non-JSON → pesan hanya status text/kosong).
+  Bukan RLS dan bukan parameter kosong.
+- **Fix:** `lib/mcn/chunked-in.ts` — `runInChunks`/`selectInChunks` memecah id per 100
+  (pola jalur GMV Video). Dipakai di semua delete & select `.in(ids)` jalur Creator
+  Analysis (Content/All, kategori Live) dan legacy. Histori per kreator dibaca per 25
+  kreator supaya tidak terpotong max-rows 1.000. Upload ulang minggu yang sama tetap
+  delete-then-insert per (kreator, minggu[, kategori]) → idempoten. Pesan error tidak
+  pernah kosong lagi. **Tanpa migrasi.**
+- **Test:** `scripts/qc_creator_analysis_cleanup.mjs` (CI).
+
+---
+
 ## 2026-11-18 — Fix upload Creator Analysis "username_uniq" + kategori upload Content/Live
 
 **Sumber:** bug report Rizal (CM Lead) 2026-11-13.
