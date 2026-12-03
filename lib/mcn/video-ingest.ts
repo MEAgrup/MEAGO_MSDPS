@@ -10,10 +10,19 @@ import { normalizeIndustry, type Industry } from "./industry-normalize";
 // ---- parsePlainNumber ----
 // "306336120.270811", "0.000000", "1,234.56" (EN-style thousands) → number.
 // Desimal-titik polos, bukan format Rupiah (lib/mcn/parsers.ts:parseRupiah berbeda).
+// Format Indonesia dari Excel lokal ID juga dikenali (bug 2026-12-01 "numeric field
+// overflow"): koma desimal "306336120,270811" dulu dibaca 306.336.120.270.811 (koma
+// dibuang) → melewati numeric(15,2). Aturan: satu koma diikuti BUKAN tepat 3 digit =
+// desimal; titik ribuan berulang ("1.500.000") atau titik ribuan + koma desimal
+// ("1.500.000,50") = format ID. "1,500" & "1.500" tetap dibaca seperti dulu (EN).
 export function parsePlainNumber(s: string): number | null {
   const trimmed = s.trim();
   if (trimmed === "") return null;
-  const cleaned = trimmed.replace(/,/g, "");
+  const idLocale =
+    /^-?\d+,(\d{1,2}|\d{4,})$/.test(trimmed) ||
+    /^-?\d{1,3}(\.\d{3}){2,}(,\d+)?$/.test(trimmed) ||
+    /^-?\d{1,3}(\.\d{3})+,\d+$/.test(trimmed);
+  const cleaned = idLocale ? trimmed.replace(/\./g, "").replace(",", ".") : trimmed.replace(/,/g, "");
   if (!/^-?\d+(\.\d+)?$/.test(cleaned)) return null;
   const n = parseFloat(cleaned);
   return Number.isFinite(n) ? n : null;
@@ -526,6 +535,43 @@ export function aggregateVideoRows(rows: VideoGmvRow[], additive: boolean): { ro
     if (!prev.locationName && r.locationName) prev.locationName = r.locationName;
   }
   return { rows: [...byKey.values()], merged };
+}
+
+// ---- Batas kolom creator_video_gmv ------------------------------------------------
+// Bug 2026-12-01 (Rizal): satu sel di luar kapasitas kolom (mis. GMV ≥ 10 triliun karena
+// format angka/kolom tertukar) membuat SELURUH upload gagal "numeric field overflow"
+// tanpa tahu baris mana. Kini dicek sebelum insert: baris itu dilewati & dilaporkan
+// (video, kreator, nilai), baris lain tetap masuk.
+//   sales_value numeric(15,2) · conversion_rate numeric(5,2) · orders integer · views/likes/comments/shares bigint
+export const VIDEO_GMV_LIMITS = {
+  salesValue: 9_999_999_999_999.99,
+  conversionRate: 999.99,
+  orders: 2_147_483_647,
+  count: Number.MAX_SAFE_INTEGER,
+} as const;
+
+export function checkVideoRowLimits(rows: VideoGmvRow[]): { rows: VideoGmvRow[]; skipped: VideoGmvSkip[] } {
+  const kept: VideoGmvRow[] = [];
+  const skipped: VideoGmvSkip[] = [];
+  const over = (v: number | null, max: number) => v !== null && (!Number.isFinite(v) || Math.abs(v) > max);
+  for (const r of rows) {
+    const bad: string[] = [];
+    if (over(r.salesValue, VIDEO_GMV_LIMITS.salesValue)) bad.push(`Video GMV ${r.salesValue}`);
+    if (over(r.conversionRate, VIDEO_GMV_LIMITS.conversionRate)) bad.push(`Conversion Rate ${r.conversionRate}`);
+    if (over(r.orders, VIDEO_GMV_LIMITS.orders)) bad.push(`Video Orders ${r.orders}`);
+    for (const k of ["views", "likes", "comments", "shares"] as const) {
+      if (over(r[k], VIDEO_GMV_LIMITS.count)) bad.push(`${k} ${r[k]}`);
+    }
+    if (bad.length === 0) {
+      kept.push(r);
+      continue;
+    }
+    skipped.push({
+      rowIndex: 0,
+      reason: `Video ${r.videoId} (${r.username}): ${bad.join(", ")} di luar batas — cek format angka / kolom tertukar`,
+    });
+  }
+  return { rows: kept, skipped };
 }
 
 // Server membaca file dari Storage sebagai buffer — lihat lib/mcn/file-read.ts
