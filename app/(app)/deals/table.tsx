@@ -88,6 +88,33 @@ function isIncomplete(d: Deal): boolean {
   return !d.kategori_poi;
 }
 
+// Info merchant dari lead terhubung (page.tsx). Deal hasil Import Bulking
+// (Kode/Leads ID) belum mengisi kategori_poi — kategorinya dibaca dari lead.
+export type LeadInfo = { brand_category: string | null; wilayah: string | null };
+
+function dealKategori(d: Deal, leadInfoById: Record<string, LeadInfo>): string | null {
+  return d.kategori_poi ?? (d.lead_id ? leadInfoById[d.lead_id]?.brand_category ?? null : null);
+}
+
+// Field yang masih harus diisi lewat "Lengkapi Data" — hanya untuk tooltip
+// badge status; penentu "Lengkapi Data" tetap isIncomplete().
+function missingDealFields(d: Deal, leadInfoById: Record<string, LeadInfo>): string[] {
+  const kategori = dealKategori(d, leadInfoById);
+  const out: string[] = [];
+  if (!d.lead_id) out.push("POI/Merchant");
+  if (!d.bd_id) out.push("BD");
+  if (!d.ops_name) out.push("Nama OPS");
+  if (!d.kategori_poi) out.push(kategori ? `Kategori POI (konfirmasi: ${kategori})` : "Kategori POI");
+  if (!d.pic_name) out.push("PIC");
+  if (!d.pic_whatsapp) out.push("WhatsApp");
+  if (!d.benefit) out.push("Benefit");
+  if (!d.visit_start_date || !d.visit_end_date) out.push("Visit");
+  if ((kategori === "Dining" || d.bentuk_kerjasama === "Berbayar") && (!d.tanggal_mulai_kontrak || !d.tanggal_akhir_kontrak)) {
+    out.push("Tanggal kontrak");
+  }
+  return out;
+}
+
 function toDatetimeLocal(date: string | null, time: string | null): string {
   if (!date) return "";
   return `${date}T${(time ?? "00:00").slice(0, 5)}`;
@@ -436,6 +463,7 @@ function BulkDeleteBar({ ids, needsApproval }: { ids: string[]; needsApproval: b
 
 function EditDealModal({
   deal,
+  leadKategori,
   dealingLeads,
   bdOptions,
   benefitOptions,
@@ -444,6 +472,8 @@ function EditDealModal({
   blocked,
 }: {
   deal: Deal;
+  // Prefill kategori dari lead untuk deal hasil Import Bulking.
+  leadKategori?: string | null;
   dealingLeads: PoolLead[];
   bdOptions: BdOption[];
   benefitOptions: string[];
@@ -524,7 +554,7 @@ function EditDealModal({
                     lead_id: deal.lead_id ?? "",
                     bd_id: deal.bd_id ?? "",
                     ops_name: deal.ops_name ?? "",
-                    kategori_poi: (deal.kategori_poi as BrandCategory | null) ?? "",
+                    kategori_poi: ((deal.kategori_poi ?? leadKategori) as BrandCategory | null) ?? "",
                     pic_name: deal.pic_name ?? "",
                     pic_whatsapp: deal.pic_whatsapp ?? "",
                     tanggal_mulai_kontrak: deal.tanggal_mulai_kontrak ?? "",
@@ -920,6 +950,7 @@ export function DealsBoard({
   bridgeByDeal = {},
   paymentByTrxId = {},
   cdpsPlanByDeal = {},
+  leadInfoById = {},
 }: {
   deals: Deal[];
   dealingLeads: PoolLead[];
@@ -940,6 +971,7 @@ export function DealsBoard({
   // transaksi + rencana layanan CDPS per deal.
   paymentByTrxId?: Record<string, PaymentInfo>;
   cdpsPlanByDeal?: Record<string, CdpsPlanInfo>;
+  leadInfoById?: Record<string, LeadInfo>;
 }) {
   const [query, setQuery] = useState("");
   const [bdFilter, setBdFilter] = useState("");
@@ -1003,7 +1035,7 @@ export function DealsBoard({
         case "bd":
           return (d.bd_id && bdNameById[d.bd_id]) ?? "";
         case "kategori":
-          return d.kategori_poi ?? "";
+          return dealKategori(d, leadInfoById) ?? "";
         case "bentuk":
           return d.bentuk_kerjasama ?? "";
         case "nominal":
@@ -1015,7 +1047,7 @@ export function DealsBoard({
       }
     };
     return [...filtered].sort((a, b) => val(a).localeCompare(val(b)) * dir);
-  }, [filtered, sortKey, sortDir, bdNameById]);
+  }, [filtered, sortKey, sortDir, bdNameById, leadInfoById]);
 
   const pageCount = Math.max(1, Math.ceil(sorted.length / pageSize));
   const clampedPage = Math.min(page, pageCount);
@@ -1060,7 +1092,8 @@ export function DealsBoard({
       "Unique ID": d.unique_id ?? "",
       "POI / Merchant": d.brand_name,
       BD: (d.bd_id && bdNameById[d.bd_id]) ?? "",
-      Kategori: d.kategori_poi ?? "",
+      Kota: (d.lead_id && leadInfoById[d.lead_id]?.wilayah) || "",
+      Kategori: dealKategori(d, leadInfoById) ?? "",
       "Bentuk Kerjasama": d.bentuk_kerjasama ?? "",
       Nominal: d.nominal_harga,
       Benefit: d.benefit ?? "",
@@ -1240,9 +1273,16 @@ export function DealsBoard({
                     </div>
                   )}
                 </td>
-                <td>{d.brand_name}</td>
+                <td>
+                  {d.brand_name}
+                  {d.lead_id && leadInfoById[d.lead_id]?.wilayah && (
+                    <div className="muted" style={{ fontSize: 11 }}>
+                      {leadInfoById[d.lead_id].wilayah}
+                    </div>
+                  )}
+                </td>
                 <td>{(d.bd_id && bdNameById[d.bd_id]) ?? "—"}</td>
-                <td className="muted">{d.kategori_poi ?? "—"}</td>
+                <td className="muted">{dealKategori(d, leadInfoById) ?? "—"}</td>
                 <td>
                   {d.pic_name ?? "—"}
                   <div className="mono" style={{ fontSize: 11 }}>
@@ -1259,7 +1299,9 @@ export function DealsBoard({
                 <td className="muted">{visitLabel(d.visit_start_date, d.visit_start_time, d.visit_end_date, d.visit_end_time)}</td>
                 <td>
                   {isIncomplete(d) ? (
-                    <span className="badge amber">Lengkapi Data</span>
+                    <span className="badge amber" title={`Belum diisi: ${missingDealFields(d, leadInfoById).join(", ")}`}>
+                      Lengkapi Data
+                    </span>
                   ) : (
                     <span className="badge green">Lengkap</span>
                   )}
@@ -1278,6 +1320,7 @@ export function DealsBoard({
                     <div className="actions-row" style={{ justifyContent: "flex-end" }}>
                       <EditDealModal
                         deal={d}
+                        leadKategori={dealKategori(d, leadInfoById)}
                         dealingLeads={dealingLeads}
                         bdOptions={bdOptions}
                         benefitOptions={benefitOptions}
