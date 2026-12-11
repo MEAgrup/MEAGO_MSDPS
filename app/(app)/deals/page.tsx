@@ -1,6 +1,13 @@
 import { redirect } from "next/navigation";
 import { getCachedClient, getSessionUser, getEmployee } from "@/lib/supabase/server";
-import { DealsBoard, type Deal, type DealChangeRequest, type CdpsPlanInfo, type PaymentInfo } from "./table";
+import {
+  DealsBoard,
+  type Deal,
+  type DealChangeRequest,
+  type CdpsPlanInfo,
+  type LeadInfo,
+  type PaymentInfo,
+} from "./table";
 import { paidPercent } from "@/lib/bridge/payload";
 import type { PoolLead } from "../leads/pool";
 
@@ -125,6 +132,25 @@ export default async function DealsPage() {
     if (o.deal_id) bridgeByDeal[o.deal_id] = { status: o.status, ord_code: o.ord_code, last_error: o.last_error };
   }
   const dealingLeads = (dealingLeadsRaw as PoolLead[] | null) ?? [];
+
+  // Info merchant dari lead terhubung (Kategori & Kota) — dipakai tabel sebagai
+  // fallback untuk deal hasil Import Bulking yang kategori_poi-nya belum diisi
+  // (lihat importMasterDealBulk). Lead Dealing/Renewal sudah ada di
+  // dealingLeads; sisanya (lead yang statusnya sudah berubah) diambil per 200.
+  const leadInfoById: Record<string, LeadInfo> = {};
+  for (const l of dealingLeads) leadInfoById[l.id] = { brand_category: l.brand_category, wilayah: l.wilayah };
+  const missingLeadIds = [
+    ...new Set(deals.map((d) => d.lead_id).filter((id): id is string => !!id && !leadInfoById[id])),
+  ];
+  for (let i = 0; i < missingLeadIds.length; i += 200) {
+    const { data } = await supabase
+      .from("leads")
+      .select("id, brand_category, wilayah")
+      .in("id", missingLeadIds.slice(i, i + 200));
+    for (const l of (data as ({ id: string } & LeadInfo)[] | null) ?? []) {
+      leadInfoById[l.id] = { brand_category: l.brand_category, wilayah: l.wilayah };
+    }
+  }
   const employees = (emps as { id: string; full_name: string; division: string; active: boolean | null }[] | null) ?? [];
   const benefitOptions = (benefits ?? []).map((b) => b.label);
 
@@ -170,6 +196,7 @@ export default async function DealsPage() {
         bridgeByDeal={bridgeByDeal}
         paymentByTrxId={paymentByTrxId}
         cdpsPlanByDeal={cdpsPlanByDeal}
+        leadInfoById={leadInfoById}
       />
     </>
   );

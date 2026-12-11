@@ -29,3 +29,7 @@ jobs:
         run: node scripts/qc_video_gmv_ingest.mjs
       - name: QC GMV Video (numeric overflow, angka besar, file banyak baris)
         run: node scripts/qc_video_gmv_limits.mjs
+      - name: QC Import Bulking Merchant Deals (Kode/Leads ID, alias Unique_ID, tarik data dari Pool Lead)
+        run: node scripts/qc_deal_import_leads.mjs
+      - name: QC bulk Update Status Leads (Renewal dari non-Dealing dilewati)
+        run: node scripts/qc_lead_status_bulk.mjs

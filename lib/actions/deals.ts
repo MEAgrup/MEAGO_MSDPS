@@ -12,6 +12,14 @@ import {
 } from "@/lib/deals/intake";
 import { parseIntTolerant, parseRupiah } from "@/lib/mcn/parsers";
 import { readCdpsPlan, type CdpsPlan } from "@/lib/bridge/plan";
+import {
+  IMPORT_LEAD_COLUMNS,
+  normalizeLeadCode,
+  planDealImport,
+  summarizeRows,
+  type ImportDealRow,
+  type ImportLeadRef,
+} from "@/lib/deals/import-rows";
 import { upsertCdpsPlan, tryEnqueueNow, describeEnqueue } from "@/lib/bridge/server";
 
 export type ActionResult = { ok: boolean; message: string };
@@ -328,42 +336,22 @@ export async function registerDealTransaction(
   return { ok: true, message: `Transaksi deal ${deal.code} — ${parsed.brand_name} tersimpan.${notes}` };
 }
 
-export type ImportDealRow = {
-  unique_id: string;
-  bentuk_kerjasama: string;
-  nominal: string;
-  benefit: string;
-  visit_mulai: string;
-  visit_berakhir: string;
-  jumlah_kreator: string;
-  jumlah_konten: string;
-  link_brief: string;
-};
+export type { ImportDealRow };
 
-function normalizeBentukKerjasamaCell(raw: string): "Berbayar" | "Free/Barter" | null {
-  const v = raw.trim().toLowerCase();
-  if (v === "berbayar") return "Berbayar";
-  if (v === "free" || v === "barter" || v === "free/barter") return "Free/Barter";
-  return null;
-}
-
-// parseDealDateTimeCell — menerima "YYYY-MM-DD", "YYYY-MM-DD HH:mm", atau
-// "YYYY-MM-DDTHH:mm" (SheetJS bisa mengembalikan salah satu tergantung format
-// sel di Excel/tanggal-as-text). Jam opsional, default 00:00.
-function parseDealDateTimeCell(raw: string): { date: string; time: string } | null {
-  const m = raw.trim().match(/^(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}:\d{2}))?/);
-  if (!m) return null;
-  return { date: m[1], time: m[2] ?? "00:00" };
-}
-
-// importMasterDealBulk — "Import Bulking" (tab Merchant Deals): tiap baris
-// disimpan sebagai brand_deals TANPA kategori_poi/lead_id/bd_id/ops_name/PIC
-// (sengaja dikosongkan — trigger brand_deals_validate melewati seluruh
-// validasi wajib POI selama kategori_poi masih null, lihat migrasi 0333).
-// Baris hasil import ditandai "Belum Lengkap" di tabel (isIncomplete()) dan
-// dilengkapi satu per satu lewat tombol "Lengkapi Data" (updateDealTransaction)
-// — pola yang sama seperti importMasterDeal sebelum dihapus (PR #26), hanya
-// sumber datanya kini file .xlsx/.csv (di-parse client-side), bukan textarea CSV.
+// importMasterDealBulk — "Import Bulking" (tab Merchant Deals). Kolom pertama
+// file = Kode/Leads ID (leads.code di Pool Lead); data merchant (POI, BD, PIC,
+// WhatsApp) ditarik otomatis dari lead tsb — satu query .in("code") per
+// potongan, bukan satu query per baris. Validasi & mapping per baris ada di
+// planDealImport (lib/deals/import-rows.ts, ikut di-QC tanpa DB).
+//
+// Kode lead hanya referensi: unique_id dibiarkan null (unique index
+// brand_deals_unique_id_uniq tidak memblokir lead yang sama diimpor ulang) dan
+// Deal ID tetap next_code('DEAL') dari trigger. kategori_poi SENGAJA tidak
+// diisi — trigger brand_deals_validate (0355) mewajibkan ops_name, tanggal
+// kontrak (Dining) dst. begitu kategori_poi terisi, dan template tidak memuat
+// kolom itu. Baris tetap tampil "Lengkapi Data" (isIncomplete) dengan
+// kategori/kota dibaca dari lead; "Lengkapi Data" (updateDealTransaction →
+// readDealFields) menuntaskannya seperti deal manual.
 export async function importMasterDealBulk(_prev: ActionResult | null, formData: FormData): Promise<ActionResult> {
   const { supabase, user, me } = await ctx();
   if (!user || !me) return { ok: false, message: "Tidak terautentikasi." };
@@ -381,82 +369,63 @@ export async function importMasterDealBulk(_prev: ActionResult | null, formData:
   if (!Array.isArray(rows) || rows.length === 0) return { ok: false, message: "Tidak ada baris untuk diimpor." };
   if (rows.length > 500) return { ok: false, message: "Maksimal 500 baris per import — pecah file jadi beberapa batch." };
 
-  let inserted = 0;
-  const skipped: { row: number; reason: string }[] = [];
-
-  for (let i = 0; i < rows.length; i++) {
-    const rowNum = i + 2; // +1 header, +1 karena baris pertama data = baris 2 di sheet
-    const r = rows[i];
-
-    const unique_id = String(r.unique_id ?? "").trim();
-    if (!unique_id) {
-      skipped.push({ row: rowNum, reason: "Unique ID kosong" });
-      continue;
+  // Cari lead berdasarkan code (dinormalisasi huruf besar — format next_code
+  // 'LEAD-YYYYMM-NNNN'). Dipotong per 200 supaya URL PostgREST tidak kepanjangan.
+  const codes = [...new Set(rows.map((r) => normalizeLeadCode(r?.lead_code)).filter(Boolean))];
+  const leadsByCode = new Map<string, ImportLeadRef>();
+  for (let i = 0; i < codes.length; i += 200) {
+    const { data, error } = await supabase
+      .from("leads")
+      .select(IMPORT_LEAD_COLUMNS)
+      .in("code", codes.slice(i, i + 200));
+    if (error) return { ok: false, message: `Gagal membaca Pool Lead: ${error.message}` };
+    for (const l of (data as ImportLeadRef[] | null) ?? []) {
+      if (l.code) leadsByCode.set(normalizeLeadCode(l.code), l);
     }
-    const bentuk_kerjasama = normalizeBentukKerjasamaCell(String(r.bentuk_kerjasama ?? ""));
-    if (!bentuk_kerjasama) {
-      skipped.push({ row: rowNum, reason: `Bentuk Kerjasama tidak dikenal: "${r.bentuk_kerjasama ?? ""}"` });
-      continue;
-    }
-    const nominal_harga = bentuk_kerjasama === "Free/Barter" ? 0 : parseRupiah(String(r.nominal ?? "")) ?? null;
-    if (bentuk_kerjasama === "Berbayar" && (nominal_harga === null || nominal_harga <= 0)) {
-      skipped.push({ row: rowNum, reason: "Nominal wajib diisi (angka > 0) untuk Berbayar" });
-      continue;
-    }
-    const kreator_needed = parseIntTolerant(String(r.jumlah_kreator ?? ""));
-    if (kreator_needed === null || kreator_needed <= 0) {
-      skipped.push({ row: rowNum, reason: "Jumlah Kreator wajib diisi (angka > 0)" });
-      continue;
-    }
-    const visitMulai = parseDealDateTimeCell(String(r.visit_mulai ?? ""));
-    const visitBerakhir = parseDealDateTimeCell(String(r.visit_berakhir ?? ""));
-    if (String(r.visit_mulai ?? "").trim() && !visitMulai) {
-      skipped.push({ row: rowNum, reason: "Format Visit Mulai tidak dikenali (pakai YYYY-MM-DD)" });
-      continue;
-    }
-    if (String(r.visit_berakhir ?? "").trim() && !visitBerakhir) {
-      skipped.push({ row: rowNum, reason: "Format Visit Berakhir tidak dikenali (pakai YYYY-MM-DD)" });
-      continue;
-    }
-
-    const benefit = String(r.benefit ?? "").trim() || null;
-    const konten_needed = String(r.jumlah_konten ?? "").trim() ? parseIntTolerant(String(r.jumlah_konten)) : null;
-    const brief_link = String(r.link_brief ?? "").trim() || null;
-
-    const { error } = await supabase.from("brand_deals").insert({
-      brand_name: unique_id,
-      unique_id,
-      sourced_by_role: me.division === "CreatorManagement" && !(me.is_od || me.is_director) ? "cm" : "bd",
-      bentuk_kerjasama,
-      nominal_harga,
-      benefit,
-      visit_start_date: visitMulai?.date ?? null,
-      visit_start_time: visitMulai?.time ?? null,
-      visit_end_date: visitBerakhir?.date ?? null,
-      visit_end_time: visitBerakhir?.time ?? null,
-      kreator_needed,
-      konten_needed,
-      brief_link,
-    });
-    if (error) {
-      skipped.push({ row: rowNum, reason: error.code === "23505" ? `Unique ID duplikat (${unique_id})` : error.message });
-      continue;
-    }
-    inserted++;
   }
 
-  revalidatePath("/deals");
-  const preview = skipped
-    .slice(0, 10)
-    .map((s) => `baris ${s.row}: ${s.reason}`)
-    .join("; ");
-  const more = skipped.length > 10 ? ` (+${skipped.length - 10} lagi)` : "";
-  return {
-    ok: inserted > 0,
-    message: `Import selesai: ${inserted} baris masuk (tandai "Lengkapi Data" utk isi POI/Merchant, BD, Kategori, dst), ${skipped.length} dilewati${
-      skipped.length ? ` — ${preview}${more}` : ""
-    }.`,
-  };
+  const plan = planDealImport(rows, leadsByCode);
+  const skipped = [...plan.skipped];
+  const sourced_by_role = me.division === "CreatorManagement" && !(me.is_od || me.is_director) ? "cm" : "bd";
+
+  // Satu insert untuk semua baris valid; bila DB menolak salah satu (trigger),
+  // ulangi per baris supaya baris lain tetap masuk & alasannya terlapor.
+  let insertedRows = plan.inserts;
+  if (plan.inserts.length > 0) {
+    const { error } = await supabase
+      .from("brand_deals")
+      .insert(plan.inserts.map((p) => ({ ...p.payload, sourced_by_role })));
+    if (error) {
+      insertedRows = [];
+      for (const p of plan.inserts) {
+        const { error: rowErr } = await supabase.from("brand_deals").insert({ ...p.payload, sourced_by_role });
+        if (rowErr) skipped.push({ row: p.row, reason: `${rowErr.message} — ${p.code}` });
+        else insertedRows.push(p);
+      }
+    }
+  }
+  skipped.sort((x, y) => x.row - y.row);
+
+  const inserted = insertedRows.length;
+  const leadIncomplete = insertedRows
+    .filter((p) => p.leadMissing.length > 0)
+    .map((p) => ({ row: p.row, reason: `${p.code} belum ada ${p.leadMissing.join(", ")}` }));
+
+  if (inserted > 0) {
+    revalidatePath("/deals");
+    revalidatePath("/leads");
+  }
+  let message = `Import selesai: ${inserted} baris masuk & terhubung ke Pool Lead, ${skipped.length} dilewati${
+    skipped.length ? ` — ${summarizeRows(skipped)}` : ""
+  }.`;
+  if (inserted > 0) {
+    message +=
+      ' Lengkapi Nama OPS & tanggal kontrak lewat "Lengkapi Data".' +
+      (leadIncomplete.length
+        ? ` ${leadIncomplete.length} baris datanya di lead belum lengkap (isi saat "Lengkapi Data"): ${summarizeRows(leadIncomplete)}.`
+        : "");
+  }
+  return { ok: inserted > 0, message };
 }
 
 const PAYMENT_INTENTS = ["Lunas", "Bayar Sebagian", "Termin", "Bayar di Belakang"] as const;
