@@ -10,6 +10,7 @@ import {
   type ActionResult,
 } from "@/lib/actions/employees";
 import { DIVISIONS, DIVISION_LABELS, type Division } from "@/lib/divisions";
+import { HrisPicker, type HrisPickerOption } from "./hris-picker";
 import {
   isoToWibLocalInput,
   type LeadOnboardingWindow,
@@ -48,7 +49,13 @@ export function AdminConnectionCheck() {
   );
 }
 
-export function AddEmployeeForm() {
+export function AddEmployeeForm({
+  options,
+  loadError,
+}: {
+  options: HrisPickerOption[];
+  loadError: string | null;
+}) {
   const [state, formAction, pending] = useActionState<ActionResult | null, FormData>(
     createEmployee,
     null
@@ -61,21 +68,8 @@ export function AddEmployeeForm() {
           {state.message}
         </div>
       )}
+      <HrisPicker options={options} loadError={loadError} resetKey={state?.ok ? state : null} />
       <div className="row">
-        <div>
-          <label>Nama Lengkap *</label>
-          <input name="full_name" required />
-        </div>
-        <div>
-          <label>Email *</label>
-          <input name="email" type="email" placeholder="nama@meago.test" required />
-        </div>
-      </div>
-      <div className="row">
-        <div>
-          <label>Password Awal</label>
-          <input name="password" type="text" placeholder="kosongkan = dibuatkan sistem" />
-        </div>
         <div>
           <label>Divisi *</label>
           <select name="division" required defaultValue="">
@@ -85,8 +79,6 @@ export function AddEmployeeForm() {
             ))}
           </select>
         </div>
-      </div>
-      <div className="row">
         <div>
           <label>Level</label>
           <select name="rank" defaultValue="staff">
@@ -94,17 +86,16 @@ export function AddEmployeeForm() {
             <option value="lead">Lead / SPV</option>
           </select>
         </div>
-        <div />
       </div>
       <div className="checks">
         <label><input type="checkbox" name="is_od" /> OD (Org Development)</label>
         <label><input type="checkbox" name="is_director" /> Director</label>
-        <label>
-          <input type="checkbox" name="must_change_password" defaultChecked /> Password ini sementara
-          (wajib diganti pemiliknya saat login pertama)
-        </label>
       </div>
-      <button type="submit" disabled={pending}>
+      <p style={{ color: "var(--muted)", fontSize: 13, marginTop: 0 }}>
+        Nama &amp; email mengikuti HRIS. Karyawan login dengan password HRIS — tidak ada password
+        sementara.
+      </p>
+      <button type="submit" disabled={pending || !!loadError}>
         {pending ? "Menyimpan…" : "Tambah Karyawan"}
       </button>
     </form>
@@ -112,10 +103,17 @@ export function AddEmployeeForm() {
 }
 
 // LeadAddEmployeeForm — form SPV/Lead selama jendela onboarding. Sengaja tanpa
-// field divisi, level, peran, dan password: keempatnya dipaksa server (dan
-// ditolak DB kalau menyimpang), jadi menampilkannya hanya mengundang percobaan
-// yang pasti gagal.
-export function LeadAddEmployeeForm({ division }: { division: string }) {
+// field divisi, level, dan peran: ketiganya dipaksa server (dan ditolak DB kalau
+// menyimpang). Karyawan dipilih dari HRIS; tidak ada password sementara.
+export function LeadAddEmployeeForm({
+  division,
+  options,
+  loadError,
+}: {
+  division: string;
+  options: HrisPickerOption[];
+  loadError: string | null;
+}) {
   const [state, formAction, pending] = useActionState<ActionResult | null, FormData>(
     createEmployee,
     null
@@ -128,16 +126,7 @@ export function LeadAddEmployeeForm({ division }: { division: string }) {
           {state.message}
         </div>
       )}
-      <div className="row">
-        <div>
-          <label>Nama Lengkap *</label>
-          <input name="full_name" required />
-        </div>
-        <div>
-          <label>Email *</label>
-          <input name="email" type="email" placeholder="nama@meago.test" required />
-        </div>
-      </div>
+      <HrisPicker options={options} loadError={loadError} resetKey={state?.ok ? state : null} />
       <div className="row">
         <div>
           <label>Divisi</label>
@@ -148,7 +137,7 @@ export function LeadAddEmployeeForm({ division }: { division: string }) {
           <input value="Staff" disabled readOnly />
         </div>
       </div>
-      <button type="submit" disabled={pending}>
+      <button type="submit" disabled={pending || !!loadError}>
         {pending ? "Menyimpan…" : "Tambah Anggota Tim"}
       </button>
     </form>

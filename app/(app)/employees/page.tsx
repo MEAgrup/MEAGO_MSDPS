@@ -13,6 +13,12 @@ import {
   OnboardingWindowForm,
 } from "./add-form";
 import { EmployeesTable } from "./employees-table";
+import type { HrisPickerOption } from "./hris-picker";
+import {
+  accountEmailOf,
+  isAlreadyRegistered,
+  listActiveHrisEmployees,
+} from "@/lib/jarvis/employees";
 
 type Employee = {
   id: string;
@@ -26,6 +32,8 @@ type Employee = {
   created_by: string | null;
   created_via: string | null;
   must_change_password: boolean;
+  jarvis_id: string | null;
+  office_email: string | null;
 };
 
 export default async function EmployeesPage() {
@@ -41,7 +49,7 @@ export default async function EmployeesPage() {
     supabase
       .from("employees")
       .select(
-        "id, full_name, email, division, rank, is_od, is_director, active, created_by, created_via, must_change_password"
+        "id, full_name, email, division, rank, is_od, is_director, active, created_by, created_via, must_change_password, jarvis_id, office_email"
       )
       .order("division")
       .order("full_name"),
@@ -61,7 +69,33 @@ export default async function EmployeesPage() {
     (me?.division ? window.divisions.includes(me.division as Division) : false);
   const leadCanAdd = !mgmt && isLead && status.open && leadDivisionAllowed;
 
-  const tempPasswordCount = rows.filter((e) => e.must_change_password).length;
+  // Akun terkonek HRIS tidak memakai password lokal — tidak dihitung "sementara".
+  const tempPasswordCount = rows.filter((e) => e.must_change_password && !e.jarvis_id).length;
+  const connectedCount = rows.filter((e) => e.jarvis_id).length;
+
+  // Modul 3: karyawan baru dipilih dari daftar AKTIF HRIS (Jarvis).
+  let hrisOptions: HrisPickerOption[] = [];
+  let hrisError: string | null = null;
+  if (mgmt || leadCanAdd) {
+    try {
+      const taken = {
+        jarvisIds: new Set(rows.map((e) => e.jarvis_id).filter((v): v is string => !!v)),
+        emails: new Set(
+          rows.flatMap((e) => [e.email, e.office_email]).filter((v): v is string => !!v).map((v) => v.toLowerCase())
+        ),
+      };
+      hrisOptions = (await listActiveHrisEmployees()).map((e) => ({
+        jarvisId: e.jarvisId,
+        name: e.name,
+        email: accountEmailOf(e),
+        department: e.department,
+        division: e.division,
+        taken: isAlreadyRegistered(e, taken),
+      }));
+    } catch {
+      hrisError = "Daftar karyawan HRIS sedang tidak bisa dimuat. Muat ulang halaman sebentar lagi.";
+    }
+  }
 
   return (
     <>
@@ -115,6 +149,9 @@ export default async function EmployeesPage() {
 
       <div className="card">
         <h2>Daftar Karyawan ({rows.length})</h2>
+        <p style={{ color: "var(--muted)", fontSize: 13, marginTop: 0 }}>
+          {connectedCount} dari {rows.length} akun terkonek HRIS (login dengan password HRIS).
+        </p>
         {tempPasswordCount > 0 && (
           <p style={{ color: "var(--muted)", fontSize: 13, marginTop: 0 }}>
             {tempPasswordCount} akun masih memegang password sementara — pemiliknya diarahkan
@@ -128,7 +165,7 @@ export default async function EmployeesPage() {
         <div className="card">
           <h2>Tambah Karyawan</h2>
           <AdminConnectionCheck />
-          <AddEmployeeForm />
+          <AddEmployeeForm options={hrisOptions} loadError={hrisError} />
         </div>
       )}
 
@@ -137,10 +174,9 @@ export default async function EmployeesPage() {
           <h2>Tambah Anggota Tim {DIVISION_LABELS[me.division as Division] ?? me.division}</h2>
           <p style={{ color: "var(--muted)", fontSize: 13, marginTop: 0 }}>
             Divisi dan level terkunci: anggota masuk sebagai <strong>Staff</strong> di divisi Anda.
-            Sistem yang membuat password sementaranya — salin dan serahkan ke yang bersangkutan;
-            password itu hanya tampil sekali dan wajib diganti sendiri saat login pertama.
+            Pilih karyawan dari HRIS — ia login dengan email HRIS + password HRIS.
           </p>
-          <LeadAddEmployeeForm division={me.division} />
+          <LeadAddEmployeeForm division={me.division} options={hrisOptions} loadError={hrisError} />
         </div>
       )}
     </>
