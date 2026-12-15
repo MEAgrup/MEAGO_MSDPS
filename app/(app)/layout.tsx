@@ -39,7 +39,10 @@ export default async function AppLayout({
   // password titipan tidak boleh memakai sistem sebelum menetapkan passwordnya
   // sendiri. /ganti-password sengaja di luar grup (app) supaya redirect ini
   // tidak memutar pada dirinya sendiri.
-  if (me?.must_change_password) redirect("/ganti-password");
+  //
+  // Akun terkonek Jarvis (jarvis_id terisi) login dengan password HRIS — tidak
+  // punya password sementara lokal, jadi gate ini dilewati untuk mereka.
+  if (me?.must_change_password && !me?.jarvis_id) redirect("/ganti-password");
 
   const div = me?.division ?? "";
   const mgmt = !!(me?.is_od || me?.is_director);

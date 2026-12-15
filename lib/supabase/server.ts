@@ -48,7 +48,7 @@ export const getEmployee = cache(async () => {
   const supabase = await getCachedClient();
   const { data } = await supabase
     .from("employees")
-    .select("id, full_name, division, rank, is_od, is_director, must_change_password")
+    .select("id, full_name, division, rank, is_od, is_director, must_change_password, jarvis_id")
     .eq("id", user.id)
     .maybeSingle();
   return data;
