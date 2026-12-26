@@ -21,6 +21,12 @@ import {
   windowStatus,
 } from "@/lib/employee-onboarding";
 
+import {
+  accountEmailOf,
+  findActiveHrisEmployee,
+  type HrisEmployeeOption,
+} from "@/lib/jarvis/employees";
+
 export type ActionResult = { ok: boolean; message: string };
 
 const RANKS = ["staff", "lead"];
@@ -151,8 +157,10 @@ export async function createEmployee(
 
     const mgmt = !!(me.is_od || me.is_director);
 
-    const email = String(formData.get("email") || "").trim().toLowerCase();
-    const full_name = String(formData.get("full_name") || "").trim();
+    // Modul 3 (2026-12-15): nama & email TIDAK diketik lagi — dipilih dari
+    // karyawan AKTIF HRIS (Jarvis). Server membaca ulang orangnya lewat
+    // jarvis_id; nama/email dari form tidak pernah dipercaya.
+    const jarvisId = String(formData.get("jarvis_id") || "").trim();
 
     // Field peran hanya dibaca dari form untuk penambah OD/Director. Untuk
     // SPV/Lead nilainya DIPAKSA dari identitas penambah — form yang dikirim
@@ -165,14 +173,11 @@ export async function createEmployee(
     const verdict = verdictForAdd(me, { division, rank, is_od, is_director }, window);
     if (!verdict.ok) return { ok: false, message: verdict.message };
 
-    if (!email || !full_name || !division) {
+    if (!jarvisId || !division) {
       return {
         ok: false,
         message: "[data tidak lengkap, silahkan lengkapi semua pertanyaan wajib!]",
       };
-    }
-    if (!EMAIL_RE.test(email)) {
-      return { ok: false, message: "Format email tidak valid." };
     }
     if (!isDivision(division)) {
       return { ok: false, message: `Divisi "${division}" tidak dikenali.` };
@@ -181,17 +186,25 @@ export async function createEmployee(
       return { ok: false, message: `Level "${rank}" tidak dikenali.` };
     }
 
-    // Password. Jalur lead SELALU sementara dan SELALU dibuat sistem — bukan
-    // pilihan UI, karena policy 0367 menolak barisnya kalau must_change_password
-    // tidak true. Jalur OD boleh mengetik sendiri; kosong = dibuatkan juga.
-    const typed = String(formData.get("password") || "");
-    const generated = verdict.via === "lead_window" || typed === "";
-    const password = generated ? generateTempPassword() : typed;
-    const mustChange =
-      verdict.via === "lead_window" ? true : formData.get("must_change_password") === "on";
-    if (password.length < 8) {
-      return { ok: false, message: "Password minimal 8 karakter." };
+    let person: HrisEmployeeOption | null;
+    try {
+      person = await findActiveHrisEmployee(jarvisId);
+    } catch {
+      return { ok: false, message: "Daftar karyawan HRIS sedang tidak bisa diakses. Coba lagi sebentar." };
     }
+    if (!person) return { ok: false, message: "Karyawan tidak ditemukan atau sudah tidak aktif di HRIS." };
+    const full_name = person.name;
+    const email = accountEmailOf(person);
+    if (!email || !EMAIL_RE.test(email)) {
+      return { ok: false, message: `${full_name} belum punya email yang valid di HRIS.` };
+    }
+
+    // Password lokal tidak pernah dipakai (login lewat Jarvis/password HRIS),
+    // tapi GoTrue mewajibkannya. Jalur lead tetap menandai must_change_password
+    // karena policy 0367 menuntutnya; akun terkonek dilewatkan dari gerbang
+    // /ganti-password oleh layout, jadi tanda itu tidak berefek.
+    const password = generateTempPassword();
+    const mustChange = verdict.via === "lead_window";
 
     // Preflight env: pembuatan akun butuh service-role. Dicek sebelum menyentuh
     // Supabase supaya salah konfigurasi terbaca jelas, bukan jadi 500.
@@ -201,6 +214,17 @@ export async function createEmployee(
     }
 
     const admin = createAdminClient();
+    const candidates = [person.personalEmail, person.officeEmail].filter(Boolean);
+    const [{ data: byJarvis }, { data: byEmail }, { data: byOffice }] = await Promise.all([
+      admin.from("employees").select("full_name").eq("jarvis_id", person.jarvisId).maybeSingle(),
+      admin.from("employees").select("full_name").in("email", candidates).limit(1),
+      admin.from("employees").select("full_name").in("office_email", candidates).limit(1),
+    ]);
+    const existing = byJarvis ?? byEmail?.[0] ?? byOffice?.[0];
+    if (existing) {
+      return { ok: false, message: `${full_name} sudah punya akun (${existing.full_name}).` };
+    }
+
     const { data: created, error: cErr } = await admin.auth.admin.createUser({
       email,
       password,
@@ -227,6 +251,8 @@ export async function createEmployee(
       created_by: me.id,
       created_via: verdict.via,
       must_change_password: mustChange,
+      jarvis_id: person.jarvisId,
+      office_email: person.officeEmail || null,
     });
     if (iErr) {
       // Roll back the orphan auth user so we don't leave a login with no profile.
@@ -246,15 +272,9 @@ export async function createEmployee(
     }
 
     revalidatePath("/employees");
-    const credential = generated
-      ? `\n\nPassword sementara: ${password}\nSerahkan ke ${full_name}; password ini hanya tampil sekali.`
-      : "";
-    const changeNote = mustChange
-      ? "\nAkun wajib mengganti password sendiri saat login pertama."
-      : "";
     return {
       ok: true,
-      message: `Karyawan ${full_name} berhasil ditambahkan.${credential}${changeNote}`,
+      message: `Karyawan ${full_name} berhasil ditambahkan.\nLogin dengan email kantor atau email pribadi HRIS + password HRIS (tidak ada password sementara).`,
     };
   } catch (e) {
     const detail = e instanceof Error ? e.message : String(e);
@@ -386,10 +406,16 @@ export async function resetEmployeePassword(
 
     const { data: target } = await supabase
       .from("employees")
-      .select("id, full_name")
+      .select("id, full_name, jarvis_id")
       .eq("id", employee_id)
       .maybeSingle();
     if (!target) return { ok: false, message: "Karyawan tidak ditemukan." };
+    if (target.jarvis_id) {
+      return {
+        ok: false,
+        message: `${target.full_name} terhubung ke HRIS — password tidak bisa direset di MSDPS. Reset lewat HRIS.`,
+      };
+    }
 
     if (!hasAdminEnv()) return { ok: false, message: withKeyWarning(ADMIN_ENV_MESSAGE) };
 

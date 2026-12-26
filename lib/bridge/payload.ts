@@ -59,6 +59,30 @@ export interface BridgeSourceRow {
   financeVerifier: BridgeFinanceVerifierRow | null;
   merchant: BridgeMerchantRow;
   lines: BridgeLineRow[];
+  // Bridge otomatis (migrasi 0377): deal boleh diteruskan sejak DP. Kalau
+  // diisi, ringkasan pembayaran ("DP 30% — Rp 4.500.000 dari Rp 15.000.000")
+  // ditambahkan ke `catatan` SETIAP baris — field string bebas yang sudah ada
+  // di kontrak v1, jadi tidak ada field baru yang bisa ditolak validator CDPS.
+  // Tidak diisi ⇒ output identik dengan sebelumnya (fixture v1 tetap cocok).
+  paymentInfo?: BridgePaymentInfo | null;
+  // Migrasi 0379 (membalik D7): Baseline & Target GMV diisi BD di MSDPS.
+  // Pola sama dengan paymentInfo — tidak diisi ⇒ output identik v1 (fixture
+  // tetap cocok). Diisi ⇒ merchant.gmv_baseline/target_gmv/link_toko/kategori
+  // (kontrak CDPS). Yang mengisinya hanya enqueue.ts, bila flag
+  // BRIDGE_KIRIM_MERCHANT_TARGET=1.
+  merchantTarget?: BridgeMerchantTargetRow | null;
+}
+
+export interface BridgeMerchantTargetRow {
+  merchant_gmv_baseline: number | string | null; // brand_deals (0379) — BUKAN brand_deals.target_gmv (campaign, 0342)
+  merchant_target_gmv: number | string | null;
+  link_akun_merchant: string | null;
+  kategori_merchant: string | null;
+}
+
+export interface BridgePaymentInfo {
+  amount_verified: number | string;
+  total_agreed_value: number | string;
 }
 
 export interface BridgeOrderPayloadV1 {
@@ -74,6 +98,14 @@ export interface BridgeOrderPayloadV1 {
     pic_whatsapp: string | null;
     tanggal_mulai_kontrak: string;
     tanggal_akhir_kontrak: string;
+    // OPSIONAL, aditif (payload_versi tetap 1) — dibaca CDPS parsePayloadV1
+    // (kontrak BRIDGE_MSDPS_CONTRACT.md). Hanya ada bila flag
+    // BRIDGE_KIRIM_MERCHANT_TARGET=1. Uang = string desimal seperti
+    // attestation.nilai. Lihat docs/DECISIONS.md 2026-11-06.
+    gmv_baseline?: string | null;
+    target_gmv?: string | null;
+    link_toko?: string | null;
+    kategori?: string | null;
   };
   attestation: {
     external_trx_ref: string;
@@ -99,6 +131,35 @@ function moneyString(v: number | string | null | undefined): string | null {
   return n.toFixed(2);
 }
 
+/** "Rp 15.000.000" — integer rupiah, titik ribuan, tanpa desimal (teks untuk manusia, bukan nilai mesin). */
+function rupiahText(n: number): string {
+  const s = Math.round(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+  return `Rp ${s}`;
+}
+
+/**
+ * Persentase pembayaran terverifikasi, dibulatkan ke bawah ke 1 desimal —
+ * ke bawah supaya 99,96% tidak pernah tampil "100%" padahal belum lunas.
+ */
+export function paidPercent(info: BridgePaymentInfo): number | null {
+  const paid = Number(info.amount_verified);
+  const total = Number(info.total_agreed_value);
+  if (!Number.isFinite(paid) || !Number.isFinite(total) || total <= 0) return null;
+  if (paid >= total) return 100;
+  return Math.floor((paid / total) * 1000) / 10;
+}
+
+/** Teks ringkasan pembayaran untuk catatan baris bridge. */
+export function paymentSummaryText(info: BridgePaymentInfo): string | null {
+  const pct = paidPercent(info);
+  if (pct === null) return null;
+  const paid = Number(info.amount_verified);
+  const total = Number(info.total_agreed_value);
+  const pctText = pct.toLocaleString("id-ID", { maximumFractionDigits: 1 });
+  if (pct >= 100) return `[Pembayaran klien: LUNAS 100% — ${rupiahText(total)}]`;
+  return `[Pembayaran klien saat diteruskan: DP ${pctText}% — ${rupiahText(paid)} dari ${rupiahText(total)}]`;
+}
+
 /**
  * Builds the v1 bridge payload. Throws (never silently defaults) when a
  * mandatory contract field is missing on the source row — a deal that passed
@@ -106,7 +167,8 @@ function moneyString(v: number | string | null | undefined): string | null {
  * the DB and this builder have drifted, not that the deal is merely incomplete.
  */
 export function buildBridgePayload(row: BridgeSourceRow): BridgeOrderPayloadV1 {
-  const { deal, bd, transaction, financeVerifier, merchant, lines } = row;
+  const { deal, bd, transaction, financeVerifier, merchant, lines, paymentInfo, merchantTarget } = row;
+  const paymentNote = paymentInfo ? paymentSummaryText(paymentInfo) : null;
 
   if (!deal.kategori_poi) throw new Error("deal.kategori_poi kosong — payload bridge butuh kategori POI");
   if (!deal.pic_name || !deal.pic_whatsapp) throw new Error("deal.pic_name/pic_whatsapp kosong");
@@ -136,6 +198,17 @@ export function buildBridgePayload(row: BridgeSourceRow): BridgeOrderPayloadV1 {
       pic_whatsapp: deal.pic_whatsapp,
       tanggal_mulai_kontrak: deal.tanggal_mulai_kontrak,
       tanggal_akhir_kontrak: deal.tanggal_akhir_kontrak,
+      // Data baseline dari BD (0379) — DI DALAM `merchant`, nama kunci sesuai
+      // kontrak CDPS (link_akun_merchant → link_toko). Tanpa merchantTarget ⇒
+      // tidak ada kunci baru (identik fixture v1).
+      ...(merchantTarget
+        ? {
+            gmv_baseline: moneyString(merchantTarget.merchant_gmv_baseline),
+            target_gmv: moneyString(merchantTarget.merchant_target_gmv),
+            link_toko: merchantTarget.link_akun_merchant?.trim() || null,
+            kategori: merchantTarget.kategori_merchant?.trim() || null,
+          }
+        : {}),
     },
     attestation: {
       external_trx_ref: transaction.code,
@@ -147,7 +220,7 @@ export function buildBridgePayload(row: BridgeSourceRow): BridgeOrderPayloadV1 {
     lines: lines.map((l) => ({
       jenis: l.jenis,
       qty: l.qty,
-      catatan: l.catatan,
+      catatan: paymentNote ? (l.catatan ? `${l.catatan} ${paymentNote}` : paymentNote) : l.catatan,
       alasan_non_roster: l.alasan_non_roster,
       nilai_cross_charge: moneyString(l.nilai_cross_charge),
     })),

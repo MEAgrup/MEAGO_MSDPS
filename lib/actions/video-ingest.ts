@@ -2,19 +2,30 @@
 
 import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
-import { createAdminClient } from "@/lib/supabase/admin";
-import { fileHashFull, buildBatchId, readWorkbookSheets } from "@/lib/mcn/file-read";
+import { createAdminClient, hasAdminEnv, ADMIN_ENV_MESSAGE } from "@/lib/supabase/admin";
+import { fileHashFull, buildBatchId, readWorkbookSheetsFromBuffer } from "@/lib/mcn/file-read";
 import {
-  parseVideoGmvWorkbook,
-  isVideoGmvWorkbook,
-  type VideoGmvRow,
+  parseVideoGmvAny,
+  pastedTextToSheets,
+  applyUploadCategory,
+  aggregateVideoRows,
+  checkVideoRowLimits,
+  parseVideoUploadCategory,
+  videoCategoryLabel,
   type WorkbookSheet,
 } from "@/lib/mcn/video-ingest";
-import { validateW1W5Period } from "@/lib/mcn/weeks";
+import { normalizeBrandName, validateBrandName } from "@/lib/mcn/gmv-video-exclusion";
 
 export type ActionResult = { ok: boolean; message: string };
 
 const ARCHIVE_BUCKET = "weekly-archives";
+// File mentah upload GMV Video (migrasi 0387). Browser mengunggah LANGSUNG ke sini lewat
+// signed upload URL supaya export besar tidak kena batas body server action (2 MB,
+// next.config.mjs) — pola Laporan Merchant (lib/actions/merchant-report.ts). Server
+// membaca lalu menghapusnya (drop-raw).
+const UPLOAD_BUCKET = "gmv-video-uploads";
+// Batas chunk untuk query .in() / insert besar (URL PostgREST & ukuran request).
+const CHUNK = 500;
 const DEFAULT_RETENTION_MONTHS = 6;
 
 // Label source_type khusus jalur video di upload_batches — memisahkan batch video dari
@@ -269,23 +280,67 @@ function readForceReprocess(formData: FormData): boolean {
   return v === "1" || v === "true" || v === "on";
 }
 
+function chunks<T>(arr: T[], n: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < arr.length; i += n) out.push(arr.slice(i, i + n));
+  return out;
+}
+
+// Master kreator bisa > 1.000 baris (batas default select PostgREST) — baca per halaman,
+// kalau tidak kreator yang sudah ada dianggap baru dan insert menabrak unique username.
+async function fetchAllCreators(
+  supabase: SupabaseClient,
+  platform: string
+): Promise<{ ok: true; rows: CreatorMaster[] } | { ok: false; message: string }> {
+  const rows: CreatorMaster[] = [];
+  const PAGE = 1000;
+  for (let from = 0; ; from += PAGE) {
+    const { data, error } = await supabase
+      .from("mcn_creators")
+      .select("id, username, name, owner_cpm_id, status")
+      .eq("platform", platform)
+      .order("id", { ascending: true })
+      .range(from, from + PAGE - 1);
+    if (error) return { ok: false, message: `Gagal membaca master kreator: ${error.message}` };
+    rows.push(...((data ?? []) as CreatorMaster[]));
+    if (!data || data.length < PAGE) return { ok: true, rows };
+  }
+}
+
+// Wewenang upload = policy INSERT creator_video_gmv (0317): CreatorManagement + management.
+function canUploadVideo(me: { division: string | null; is_od: boolean | null; is_director: boolean | null } | null) {
+  return !!me && (!!me.is_od || !!me.is_director || me.division === "CreatorManagement");
+}
+
+/** Signed upload URL — file/teks tempelan dikirim browser langsung ke Storage. */
+export async function createVideoGmvUploadUrl(
+  fileName: string
+): Promise<{ ok: true; path: string; token: string } | { ok: false; message: string }> {
+  const { user, me } = await ctx();
+  if (!user) return { ok: false, message: "Tidak terautentikasi." };
+  if (!canUploadVideo(me)) return { ok: false, message: "Tidak berwenang mengunggah GMV Video (khusus Creator Management)." };
+  if (!/\.(xlsx|xls|csv|tsv)$/i.test(fileName)) return { ok: false, message: "File harus .xlsx / .xls / .csv." };
+  if (!hasAdminEnv()) return { ok: false, message: ADMIN_ENV_MESSAGE };
+  const ext = fileName.split(".").pop()!.toLowerCase();
+  const path = `${user.id}/${Date.now()}.${ext}`;
+  const { data, error } = await createAdminClient().storage.from(UPLOAD_BUCKET).createSignedUploadUrl(path);
+  if (error || !data) return { ok: false, message: `Gagal menyiapkan upload: ${error?.message ?? "tanpa respons"}` };
+  return { ok: true, path: data.path, token: data.token };
+}
+
 // Main server action: GMV Video Weekly Tracking ingest.
-// Jalur: Parse workbook (Filter+Data) → Resolve kreator by username (auto-create) →
-// Insert per-video rows → Archive JSON → Sweep retensi.
+// Jalur: Baca file dari Storage (unggah / tempel) → Parse (Content Analysis / Template
+// Baku) → Kategori → Agregasi per (video, outlet) → Resolve kreator by username
+// (auto-create) → delete-then-insert → Archive JSON → Sweep retensi.
+// Body form HANYA berisi path Storage + pilihan kecil — tidak pernah file/teks mentah.
 export async function runVideoGmvIngest(
   _prev: ActionResult | null,
   formData: FormData
 ): Promise<ActionResult> {
-  const { supabase, user } = await ctx();
+  const { supabase, user, me } = await ctx();
   if (!user) return { ok: false, message: "Tidak terautentikasi." };
+  if (!canUploadVideo(me)) return { ok: false, message: "Tidak berwenang mengunggah GMV Video (khusus Creator Management)." };
 
-  // 1. File → sheets + hash.
-  const fileEntry = formData.get("file");
-  if (!fileEntry || typeof fileEntry === "string") {
-    return { ok: false, message: "File upload tidak ditemukan." };
-  }
-  const file = fileEntry;
-  if (file.size === 0) return { ok: false, message: "File kosong." };
   // source_type = LABEL batch (membedakan jalur video dari jalur summary di
   // upload_batches). platform = kolom master kreator, TETAP 'tiktok' — jangan
   // disamakan dengan source_type, kalau tidak lookup kreator tak akan pernah cocok
@@ -293,31 +348,60 @@ export async function runVideoGmvIngest(
   const source_type = VIDEO_SOURCE_TYPE;
   const platform = CREATOR_PLATFORM;
   const force = readForceReprocess(formData);
+  const category = parseVideoUploadCategory(String(formData.get("category") ?? ""));
+  if (category === null) return { ok: false, message: "Kategori upload tidak dikenal." };
 
+  const path = String(formData.get("upload_path") ?? "");
+  const fileName = String(formData.get("file_name") ?? "");
+  const mode = String(formData.get("mode") ?? "file");
+  if (!path.startsWith(`${user.id}/`)) return { ok: false, message: "File upload tidak ditemukan — unggah ulang." };
+  if (!hasAdminEnv()) return { ok: false, message: ADMIN_ENV_MESSAGE };
+
+  // 1. Unduh dari Storage → sheets + hash. File mentah SELALU dihapus sesudah dibaca.
   let sheets: WorkbookSheet[];
   let hash8: string;
   let hashFull: string;
+  const admin = createAdminClient();
   try {
-    const buf = Buffer.from(await file.arrayBuffer());
-    hashFull = fileHashFull(buf);
+    const { data: blob, error } = await admin.storage.from(UPLOAD_BUCKET).download(path);
+    if (error || !blob) return { ok: false, message: `File upload tidak ditemukan: ${error?.message ?? ""}` };
+    const buf = Buffer.from(await blob.arrayBuffer());
+    if (mode === "paste") {
+      const ps = String(formData.get("period_start") ?? "");
+      const pe = String(formData.get("period_end") ?? "");
+      const text = buf.toString("utf-8");
+      const built = pastedTextToSheets(text, ps, pe);
+      if (!built.ok) return { ok: false, message: built.error };
+      sheets = built.sheets;
+      hashFull = fileHashFull(Buffer.from(`${ps}|${pe}|${text}`, "utf-8"));
+    } else {
+      sheets = readWorkbookSheetsFromBuffer(buf, fileName);
+      hashFull = fileHashFull(buf);
+    }
     hash8 = hashFull.slice(0, 8);
-    sheets = await readWorkbookSheets(file);
   } catch (e) {
     return { ok: false, message: `Gagal membaca file: ${e instanceof Error ? e.message : String(e)}` };
+  } finally {
+    await admin.storage.from(UPLOAD_BUCKET).remove([path]);
   }
 
-  // Router format: jika bukan video GMV → tolak.
-  if (!isVideoGmvWorkbook(sheets)) {
-    return {
-      ok: false,
-      message: `File bukan format "GMV Video Weekly Tracking" yang diharapkan. Cek kolom: Creator ID, Video ID, Video GMV.`,
-    };
-  }
-
-  // 2. Parse workbook. Gagal → pesan error (belum ada batch row).
-  const parsed = parseVideoGmvWorkbook(sheets);
+  // 2. Parse (router format: export TikTok GO Content Analysis / Template Baku MSDPS),
+  // terapkan kategori upload, lalu agregasi pecahan per (kreator, video, outlet).
+  const parsed = parseVideoGmvAny(sheets);
   if (!parsed.ok) return { ok: false, message: parsed.error };
-  const { periodStart, periodEnd, rows, skipped } = parsed;
+  const { periodStart, periodEnd } = parsed;
+  const cat = applyUploadCategory(parsed, category);
+  if (!cat.ok) return { ok: false, message: cat.error };
+  const rawRowCount = cat.rows.length;
+  const { rows: aggRows, merged: mergedCount } = aggregateVideoRows(cat.rows, parsed.additiveFragments);
+  // Nilai di luar kapasitas kolom (sesudah pecahan dijumlah) dilewati & dilaporkan,
+  // bukan menggagalkan seluruh upload dengan "numeric field overflow".
+  const limited = checkVideoRowLimits(aggRows);
+  const rows = limited.rows;
+  const skipped = [...limited.skipped, ...cat.skipped];
+  if (rows.length === 0) {
+    return { ok: false, message: `Tidak ada baris video yang bisa diproses. ${skipped.length} baris dilewati.` };
+  }
 
   // 2b. Guard duplikat.
   const dupErr = await checkDuplicateGuard(supabase, hashFull, force);
@@ -331,12 +415,9 @@ export async function runVideoGmvIngest(
   const batch_id = buildBatchId(periodStart, hash8);
 
   // 5. Resolve kreator BY USERNAME (fallback name; else insert baru).
-  const { data: existingRaw, error: exErr } = await supabase
-    .from("mcn_creators")
-    .select("id, username, name, owner_cpm_id, status")
-    .eq("platform", platform);
-  if (exErr) return { ok: false, message: `Gagal membaca master kreator: ${exErr.message}` };
-  const existing = (existingRaw ?? []) as CreatorMaster[];
+  const fetched = await fetchAllCreators(supabase, platform);
+  if (!fetched.ok) return { ok: false, message: fetched.message };
+  const existing = fetched.rows;
 
   const byUsername = new Map<string, CreatorMaster>();
   const byName = new Map<string, CreatorMaster>();
@@ -377,13 +458,13 @@ export async function runVideoGmvIngest(
   }
 
   // Insert kreator baru (batch) → daftarkan ke byUsername.
-  if (toInsert.length > 0) {
+  for (const part of chunks(toInsert, CHUNK)) {
     const { data: created, error: cErr } = await supabase
       .from("mcn_creators")
-      .insert(toInsert)
+      .insert(part)
       .select("id, username");
     if (cErr) return { ok: false, message: `Gagal membuat kreator baru: ${cErr.message}` };
-    const insertData = new Map(toInsert.map((t) => [t.username.toLowerCase(), t]));
+    const insertData = new Map(part.map((t) => [t.username.toLowerCase(), t]));
     for (const c of created ?? []) {
       const uname = (c.username as string | null) ?? "";
       const src = insertData.get(uname.toLowerCase());
@@ -408,28 +489,23 @@ export async function runVideoGmvIngest(
   });
   if (!staging.ok) return { ok: false, message: staging.message };
   const failBatch = makeFailBatch(supabase, staging.batchRowId);
+  if (category !== "all") {
+    await supabase.from("upload_batches").update({ category }).eq("id", staging.batchRowId);
+  }
 
-  // 7. Build video_gmv insert rows (delete-then-insert per creator+period).
-  // Dedup per (kreator, video): export kadang mengulang baris video yang sama. Tanpa
-  // dedup, insert menabrak unique (creator_id, video_id, period_start) dan MENGGAGALKAN
-  // seluruh batch dengan error Postgres mentah. Occurrence terakhir menang (bukan
-  // dijumlahkan — baris berulang adalah pengulangan data yang sama, bukan tambahan).
-  const byCreatorVideo = new Map<string, Record<string, unknown>>();
+  // 7. Baris insert (sudah unik per kreator × video × outlet dari aggregateVideoRows;
+  // dua username beda-kapital yang menunjuk master sama digabung dengan "terakhir menang").
+  const byKey = new Map<string, Record<string, unknown>>();
   const creatorIds = new Set<string>();
   let unmatchedCount = 0;
-  let dedupedCount = 0;
-
   for (const row of rows) {
     const master = byUsername.get(row.username.toLowerCase());
     if (!master) {
       unmatchedCount++;
       continue; // seharusnya tidak terjadi setelah resolve
     }
-
     creatorIds.add(master.id);
-    const key = `${master.id}|${row.videoId}`;
-    if (byCreatorVideo.has(key)) dedupedCount++;
-    byCreatorVideo.set(key, {
+    byKey.set(`${master.id}|${row.videoId}|${row.locationId ?? ""}`, {
       creator_id: master.id,
       batch_id,
       video_id: row.videoId,
@@ -443,26 +519,29 @@ export async function runVideoGmvIngest(
       sales_value: row.salesValue ?? 0,
       orders: row.orders ?? 0,
       conversion_rate: row.conversionRate ?? 0,
+      category: row.category,
+      location_id: row.locationId,
+      location_name: row.locationName,
     });
   }
 
-  const videoRowsToInsert = [...byCreatorVideo.values()];
+  const videoRowsToInsert = [...byKey.values()];
   if (videoRowsToInsert.length === 0) {
     return failBatch(`Tidak ada video ter-resolve dari file (${unmatchedCount} unmatched kreator).`);
   }
 
-  // Delete existing video_gmv rows untuk creator+period (sebelum insert ulang).
-  const creatorIdArray = Array.from(creatorIds);
-  const { error: dErr } = await supabase
-    .from("creator_video_gmv")
-    .delete()
-    .in("creator_id", creatorIdArray)
-    .eq("period_start", periodStart);
-  if (dErr) return failBatch(`Gagal membersihkan video GMV: ${dErr.message}`);
+  // Delete-then-insert per kreator + periode. Upload "All" mengganti semua kategori
+  // kreator itu di minggu tsb; upload kategori hanya mengganti kategori itu (+ baris
+  // tanpa kategori, yang tak bisa dibedakan). Dipecah per chunk supaya URL .in() aman.
+  for (const ids of chunks(Array.from(creatorIds), 100)) {
+    let q = supabase.from("creator_video_gmv").delete().in("creator_id", ids).eq("period_start", periodStart);
+    if (category !== "all") q = q.or(`category.eq.${category},category.is.null`);
+    const { error: dErr } = await q;
+    if (dErr) return failBatch(`Gagal membersihkan video GMV: ${dErr.message}`);
+  }
 
-  // Insert per-video rows.
-  if (videoRowsToInsert.length > 0) {
-    const { error } = await supabase.from("creator_video_gmv").insert(videoRowsToInsert);
+  for (const part of chunks(videoRowsToInsert, CHUNK)) {
+    const { error } = await supabase.from("creator_video_gmv").insert(part);
     if (error) return failBatch(`Gagal menulis video GMV: ${error.message}`);
   }
 
@@ -471,7 +550,7 @@ export async function runVideoGmvIngest(
     .from("upload_batches")
     .update({
       status: "processed",
-      row_count_raw: rows.length,
+      row_count_raw: rawRowCount,
       creators_count: creatorIds.size,
       processed_at: new Date().toISOString(),
     })
@@ -489,7 +568,7 @@ export async function runVideoGmvIngest(
       periodStart,
       periodEnd,
       hash8,
-      rowCountRaw: rows.length,
+      rowCountRaw: rawRowCount,
       creatorsCount: creatorIds.size,
       videoRows: videoRowsToInsert,
     });
@@ -507,25 +586,76 @@ export async function runVideoGmvIngest(
 
   revalidatePath("/meago/workspace");
   revalidatePath("/meago/gmv-video");
+  revalidatePath("/meago/creators/report");
 
   // Ringkasan WAJIB menyebut semua yang tidak masuk apa adanya — kreator baru yang
-  // dibuat otomatis, baris yang di-skip parser, duplikat yang digabung, dan baris tanpa
+  // dibuat otomatis, baris yang di-skip parser, pecahan yang digabung, dan baris tanpa
   // kreator ter-resolve. Tidak ada yang dibuang diam-diam.
   const autoMsg = autoCreated.length
     ? ` Kreator baru dibuat otomatis (${autoCreated.length}, CM belum di-assign): ${autoCreated.slice(0, 10).join(", ")}${autoCreated.length > 10 ? ` (+${autoCreated.length - 10} lagi)` : ""}.`
     : "";
   const skippedPreview = skipped
     .slice(0, 10)
-    .map((s) => `baris ${s.rowIndex}: ${s.reason}`)
+    .map((s) => (s.rowIndex > 0 ? `baris ${s.rowIndex}: ${s.reason}` : s.reason))
     .join("; ");
   const skipMsg = skipped.length
-    ? ` Skipped ${skipped.length}: ${skippedPreview}${skipped.length > 10 ? ` (+${skipped.length - 10})` : ""}.`
+    ? ` Dilewati ${skipped.length}: ${skippedPreview}${skipped.length > 10 ? ` (+${skipped.length - 10})` : ""}.`
     : "";
-  const dedupMsg = dedupedCount > 0 ? ` ${dedupedCount} baris video duplikat digabung (nilai terakhir dipakai).` : "";
+  const mergeMsg =
+    mergedCount > 0
+      ? parsed.additiveFragments
+        ? ` ${mergedCount} baris pecahan (video × outlet sama) dijumlahkan.`
+        : ` ${mergedCount} baris video duplikat digabung (nilai terakhir dipakai).`
+      : "";
   const unmatchedMsg = unmatchedCount > 0 ? ` Unmatched: ${unmatchedCount} baris tanpa kreator ter-resolve.` : "";
+  const catMsg = category === "all" ? "" : ` Kategori: ${videoCategoryLabel(category)}.`;
 
   return {
     ok: true,
-    message: `Ingest Video GMV ${periodStart}..${periodEnd} selesai: ${rows.length} baris, ${creatorIds.size} kreator, ${videoRowsToInsert.length} video.${autoMsg}${dedupMsg}${unmatchedMsg}${skipMsg}${archiveMsg}`,
+    message: `Ingest Video GMV ${periodStart}..${periodEnd} selesai: ${rawRowCount} baris, ${creatorIds.size} kreator, ${videoRowsToInsert.length} baris video×outlet.${catMsg}${autoMsg}${mergeMsg}${unmatchedMsg}${skipMsg}${archiveMsg}`,
   };
+}
+
+// ---- Daftar brand yang dikecualikan (migrasi 0387) ---------------------------------
+// Wewenang ditegakkan RLS (Lead CM + management); cek di sini hanya untuk pesan jelas.
+function canManageExclusions(me: { division: string | null; rank: string | null; is_od: boolean | null; is_director: boolean | null } | null) {
+  return !!me && (!!me.is_od || !!me.is_director || (me.division === "CreatorManagement" && me.rank === "lead"));
+}
+
+export async function addExcludedBrands(_prev: ActionResult | null, formData: FormData): Promise<ActionResult> {
+  const { supabase, user, me } = await ctx();
+  if (!user) return { ok: false, message: "Tidak terautentikasi." };
+  if (!canManageExclusions(me)) return { ok: false, message: "Hanya Lead Creator Management / management yang bisa mengubah daftar brand." };
+  // Satu brand per baris (bisa tempel 27 brand sekaligus dari Excel).
+  const names = [...new Set(String(formData.get("brands") ?? "").split(/\r?\n/).map(normalizeBrandName).filter(Boolean))];
+  if (names.length === 0) return { ok: false, message: "Isi minimal satu nama brand (satu per baris)." };
+  const bad = names.map((n) => [n, validateBrandName(n)] as const).filter(([, e]) => e !== null);
+  if (bad.length > 0) return { ok: false, message: bad.map(([n, e]) => `"${n}": ${e}`).join("\n") };
+  const note = String(formData.get("note") ?? "").trim() || null;
+  const { data, error } = await supabase
+    .from("gmv_video_excluded_brands")
+    .upsert(
+      names.map((brand_name) => ({ brand_name, note, created_by: user.id })),
+      { onConflict: "brand_key", ignoreDuplicates: true }
+    )
+    .select("id");
+  if (error) return { ok: false, message: `Gagal menyimpan: ${error.message}` };
+  revalidatePath("/meago/gmv-video");
+  revalidatePath("/meago/creators/report");
+  const added = data?.length ?? 0;
+  const dup = names.length - added;
+  return { ok: true, message: `${added} brand ditambahkan ke daftar pengecualian.${dup > 0 ? ` ${dup} sudah ada sebelumnya.` : ""}` };
+}
+
+export async function removeExcludedBrand(_prev: ActionResult | null, formData: FormData): Promise<ActionResult> {
+  const { supabase, user, me } = await ctx();
+  if (!user) return { ok: false, message: "Tidak terautentikasi." };
+  if (!canManageExclusions(me)) return { ok: false, message: "Hanya Lead Creator Management / management yang bisa mengubah daftar brand." };
+  const id = String(formData.get("id") ?? "");
+  const { error, count } = await supabase.from("gmv_video_excluded_brands").delete({ count: "exact" }).eq("id", id);
+  if (error) return { ok: false, message: `Gagal menghapus: ${error.message}` };
+  if (!count) return { ok: false, message: "Brand tidak ditemukan atau tidak berwenang." };
+  revalidatePath("/meago/gmv-video");
+  revalidatePath("/meago/creators/report");
+  return { ok: true, message: "Brand dihapus dari daftar pengecualian." };
 }

@@ -4,6 +4,7 @@ import { useState } from "react";
 import { useActionState } from "react";
 import {
   verifyPayment,
+  setContractUrl,
   setTransactionFlag,
   setPayoutStatus,
   type ActionResult,
@@ -14,15 +15,25 @@ import { rupiah } from "@/lib/format";
 export function VerifyForm({
   transactionId,
   outstanding,
+  contractUrl,
+  firstVerification,
 }: {
   transactionId: string;
   outstanding: number;
+  // Link kontrak SPK/MoU di transaksi — sejak 0385 diisi BD saat mengajukan
+  // deal. Finance cukup mengecek & meng-ACC; kolom input link hanya muncul
+  // sebagai jalan cadangan bila link belum ada (transaksi lama/manual).
+  contractUrl: string | null;
+  // amount_verified masih 0 → verifikasi ini = ACC link kontrak (wajib ada,
+  // dijaga juga di RPC verify_payment, 0378/0385).
+  firstVerification: boolean;
 }) {
   const [state, action, pending] = useActionState<ActionResult | null, FormData>(
     verifyPayment,
     null
   );
   const [mode, setMode] = useState<"penuh" | "sebagian">("penuh");
+  const needsCheck = firstVerification && !!contractUrl;
 
   return (
     <form action={action} className="inline-form">
@@ -63,12 +74,93 @@ export function VerifyForm({
         />
       )}
       <input name="proof" placeholder="No. bukti (opsional)" style={{ width: 140 }} />
+      {needsCheck && (
+        <>
+          <input type="hidden" name="contract_check_required" value="1" />
+          <label style={{ display: "flex", gap: 6, alignItems: "center", fontWeight: "normal" }}>
+            <input type="checkbox" name="contract_ok" required />
+            Link SPK/MoU dari BD sudah dicek &amp; benar
+          </label>
+        </>
+      )}
+      {!contractUrl && (
+        <input
+          name="contract_url"
+          type="url"
+          pattern="https?://.+"
+          placeholder={`Link kontrak SPK/MoU${firstVerification ? " (wajib)" : ""}`}
+          required={firstVerification}
+          title="BD belum mengisi link kontrak — isi manual atau minta BD melengkapi di Merchant Deals"
+          style={{ width: 200 }}
+        />
+      )}
       <button className="sm" disabled={pending}>
-        {pending ? "…" : "Verifikasi"}
+        {pending ? "…" : needsCheck ? "ACC & Verifikasi" : "Verifikasi"}
       </button>
       {state && (
         <span className={state.ok ? "badge green" : "badge red"} title={state.message}>
-          {state.ok ? "ok" : "gagal"}
+          {state.ok ? "ok" : state.message}
+        </span>
+      )}
+    </form>
+  );
+}
+
+// Link kontrak SPK/MoU tersimpan (bisa diklik) + ganti oleh Finance (0378).
+// Nama host ditampilkan supaya Finance langsung melihat link mengarah ke mana
+// (mis. drive.google.com) sebelum meng-ACC (0385).
+function hostOf(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, "");
+  } catch {
+    return url;
+  }
+}
+
+export function ContractLink({ url, pendingCheck }: { url: string | null; pendingCheck?: boolean }) {
+  if (!url) {
+    return pendingCheck ? (
+      <span className="badge amber" title="BD belum mengisi link kontrak di Merchant Deals">
+        BD belum isi
+      </span>
+    ) : (
+      <span className="muted">—</span>
+    );
+  }
+  return (
+    <div>
+      <a href={url} target="_blank" rel="noopener noreferrer" title={url}>
+        {pendingCheck ? "Cek kontrak ↗" : "lihat kontrak"}
+      </a>
+      <div className="muted mono" style={{ fontSize: 11 }}>
+        {hostOf(url)}
+      </div>
+    </div>
+  );
+}
+
+export function ContractUrlForm({ transactionId }: { transactionId: string }) {
+  const [state, action, pending] = useActionState<ActionResult | null, FormData>(
+    setContractUrl,
+    null
+  );
+  return (
+    <form action={action} className="inline-form">
+      <input type="hidden" name="transaction_id" value={transactionId} />
+      <input
+        name="contract_url"
+        type="url"
+        pattern="https?://.+"
+        placeholder="Ganti link kontrak"
+        required
+        style={{ width: 160 }}
+      />
+      <button className="sm ghost2" disabled={pending}>
+        {pending ? "…" : "Simpan"}
+      </button>
+      {state && (
+        <span className={state.ok ? "badge green" : "badge red"} title={state.message}>
+          {state.ok ? "ok" : state.message}
         </span>
       )}
     </form>

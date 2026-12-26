@@ -71,6 +71,8 @@ export function RegisterDealModal({
                   bdOptions={bdOptions}
                   benefitOptions={benefitOptions}
                   nominalHistoryByLead={nominalHistoryByLead}
+                  withCdpsPlan
+                  withContractUrl
                   defaults={
                     fixedLead
                       ? {
@@ -102,10 +104,9 @@ export function RegisterDealModal({
 
 // ImportMasterDealForm — "Import Bulking" (tab Merchant Deals): upload file
 // .xlsx/.csv (di-parse client-side via SheetJS, lihat lib/deals/import-template.ts),
-// dikirim sebagai JSON ke importMasterDealBulk. Baris hasil import sengaja
-// belum lengkap (kategori POI/BD/PIC dst kosong) — dilengkapi satu per satu
-// lewat tombol "Lengkapi Data" di tabel, sama seperti alur "Daftarkan
-// Transaksi" biasa.
+// dikirim sebagai JSON ke importMasterDealBulk. Kolom Kode/Leads ID menarik
+// data merchant (POI, BD, kategori, PIC, WhatsApp) dari Pool Lead; yang belum
+// ada di template (Nama OPS, tanggal kontrak) dilengkapi lewat "Lengkapi Data".
 export function ImportMasterDealForm() {
   const [state, action, pending] = useActionState<ActionResult | null, FormData>(importMasterDealBulk, null);
   const [open, setOpen] = useState(false);
@@ -164,6 +165,10 @@ export function ImportMasterDealForm() {
             1) Download template di bawah (berisi contoh isian + sheet &quot;Panduan&quot; cara mengisi). 2) Isi sheet
             &quot;Data&quot; — satu baris per transaksi, jangan ubah header. 3) Upload file yang sudah diisi di sini.
           </p>
+          <p className="hint">
+            Kolom <b>Kode/Leads ID</b> diisi Kode lead dari Leads &amp; Prospek → Pool Lead (mis. LEAD-202612-0078,
+            status Dealing/Renewal). Nama POI/Merchant, BD, Kategori, PIC &amp; WhatsApp otomatis ditarik dari lead.
+          </p>
           <button type="button" className="sm ghost2" onClick={downloadDealImportTemplate}>
             Download Template
           </button>
@@ -182,7 +187,8 @@ export function ImportMasterDealForm() {
           {rows && (
             <p className="hint">
               {fileName}: {rows.length} baris siap diimpor. Baris yang datanya tidak valid akan dilewati & dilaporkan
-              setelah submit (unique ID kosong/duplikat, bentuk kerjasama tidak dikenal, dst).
+              setelah submit (Kode/Leads ID kosong/tidak ditemukan, lead belum Dealing/Renewal, bentuk kerjasama tidak
+              dikenal, dst).
             </p>
           )}
           {state && <Msg state={state} />}

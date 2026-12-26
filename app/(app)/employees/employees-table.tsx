@@ -15,9 +15,11 @@ type Employee = {
   created_by: string | null;
   created_via: string | null;
   must_change_password: boolean;
+  jarvis_id: string | null;
+  office_email: string | null;
 };
 
-type SortKey = "full_name" | "email" | "division" | "rank" | "role" | "password" | "created_by";
+type SortKey = "full_name" | "email" | "division" | "rank" | "role" | "hris" | "password" | "created_by";
 type SortDir = "asc" | "desc";
 
 const ROLE_LABEL = (e: Employee) =>
@@ -27,7 +29,11 @@ const RANK_LABEL = (e: Employee) => (e.rank === "lead" ? "Lead / SPV" : "Staff")
 
 // Password sementara diurutkan lebih dulu: baris inilah yang menuntut tindakan
 // (pemiliknya belum pernah login), bukan yang sudah beres.
-const PASSWORD_LABEL = (e: Employee) => (e.must_change_password ? "sementara" : "sendiri");
+const PASSWORD_LABEL = (e: Employee) =>
+  e.jarvis_id ? "HRIS" : e.must_change_password ? "sementara" : "sendiri";
+
+// Terkonek HRIS = jarvis_id terisi (login lewat Jarvis dengan password HRIS).
+const HRIS_LABEL = (e: Employee) => (e.jarvis_id ? "terkonek" : "belum");
 
 const COLUMNS: { key: SortKey; label: string }[] = [
   { key: "full_name", label: "Nama" },
@@ -35,6 +41,7 @@ const COLUMNS: { key: SortKey; label: string }[] = [
   { key: "division", label: "Divisi" },
   { key: "rank", label: "Level" },
   { key: "role", label: "Peran" },
+  { key: "hris", label: "HRIS" },
   { key: "password", label: "Password" },
   { key: "created_by", label: "Ditambahkan oleh" },
 ];
@@ -70,6 +77,8 @@ export function EmployeesTable({
             return RANK_LABEL(e);
           case "role":
             return ROLE_LABEL(e);
+          case "hris":
+            return HRIS_LABEL(e);
           case "password":
             return PASSWORD_LABEL(e);
           case "created_by":
@@ -138,7 +147,12 @@ export function EmployeesTable({
                 </span>
               )}
             </td>
-            <td>{e.email ?? "—"}</td>
+            <td>
+              {e.email ?? "—"}
+              {e.office_email && (
+                <span style={{ display: "block", color: "var(--muted)", fontSize: 12 }}>{e.office_email}</span>
+              )}
+            </td>
             <td>{e.division}</td>
             <td>{RANK_LABEL(e)}</td>
             <td>
@@ -147,7 +161,18 @@ export function EmployeesTable({
               {!e.is_director && !e.is_od && <span className="badge gray">Staff</span>}
             </td>
             <td>
-              {e.must_change_password ? (
+              {e.jarvis_id ? (
+                <span className="badge green">Terkonek</span>
+              ) : (
+                <span className="badge gray" title="Email tidak ada padanannya di HRIS — login lokal">
+                  Belum konek
+                </span>
+              )}
+            </td>
+            <td>
+              {e.jarvis_id ? (
+                <span className="badge indigo">HRIS</span>
+              ) : e.must_change_password ? (
                 <span className="badge amber">sementara</span>
               ) : (
                 <span className="badge green">sendiri</span>
@@ -163,7 +188,11 @@ export function EmployeesTable({
             </td>
             {canManage && (
               <td>
-                <ResetPasswordButton employeeId={e.id} name={e.full_name} />
+                {e.jarvis_id ? (
+                  <span style={{ color: "var(--muted)", fontSize: 12 }}>password via HRIS</span>
+                ) : (
+                  <ResetPasswordButton employeeId={e.id} name={e.full_name} />
+                )}
               </td>
             )}
           </tr>

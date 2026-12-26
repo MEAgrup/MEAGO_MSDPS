@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Type-check
+        run: npx tsc --noEmit -p .
+      - name: QC creator matching (bug username_uniq >1000 kreator)
+        run: node scripts/qc_creator_match.mjs
+      - name: QC Creator Analysis cleanup (Bad Request .in() ribuan kreator, upload ulang)
+        run: node scripts/qc_creator_analysis_cleanup.mjs
+      - name: QC gmv-category + report kreator
+        run: node scripts/qc_creator_category_report.mjs
+      - name: QC GMV Video (upload via Storage, file > 2 MB, kategori, brand dikecualikan)
+        run: node scripts/qc_video_gmv_storage.mjs
+      - name: QC GMV Video (format export & template)
+        run: node scripts/qc_video_gmv_ingest.mjs
+      - name: QC GMV Video (numeric overflow, angka besar, file banyak baris)
+        run: node scripts/qc_video_gmv_limits.mjs
+      - name: QC Import Bulking Merchant Deals (Kode/Leads ID, alias Unique_ID, tarik data dari Pool Lead)
+        run: node scripts/qc_deal_import_leads.mjs
+      - name: QC bulk Update Status Leads (Renewal dari non-Dealing dilewati)
+        run: node scripts/qc_lead_status_bulk.mjs

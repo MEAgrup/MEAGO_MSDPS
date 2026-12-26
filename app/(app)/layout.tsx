@@ -1,10 +1,17 @@
 import Link from "next/link";
 import { redirect } from "next/navigation";
-import { getSessionUser, getEmployee, getCreator, getCachedClient } from "@/lib/supabase/server";
+import {
+  getSessionUser,
+  getEmployee,
+  getCreatorAccount,
+  getCachedClient,
+  hasMerchantAccount,
+} from "@/lib/supabase/server";
 import { signOut } from "@/lib/actions/auth";
 import { isCampaignStaff } from "@/lib/campaign-access";
 import { LEAD_ONBOARDING_KEY, isWindowOpen, parseWindow } from "@/lib/employee-onboarding";
 import { MobileShell } from "@/components/mobile-shell";
+import { UsageTracker } from "@/components/usage-tracker";
 
 export default async function AppLayout({
   children,
@@ -17,10 +24,12 @@ export default async function AppLayout({
   const me = await getEmployee();
 
   // Cross-blocking identitas: sesi yang BUKAN karyawan tidak boleh masuk route (app).
-  // Kreator → portal; akun tanpa identitas apa pun → sign-out + login.
+  // Kreator → portal; merchant → Merchant Portal; akun tanpa identitas apa pun
+  // → sign-out + login. (Portal masing-masing yang menilai aksesnya aktif.)
   if (!me) {
-    const creator = await getCreator();
+    const creator = await getCreatorAccount();
     if (creator) redirect("/kreator/performa");
+    if (await hasMerchantAccount()) redirect("/merchant");
     const supabase = await getCachedClient();
     await supabase.auth.signOut();
     redirect("/login");
@@ -30,7 +39,10 @@ export default async function AppLayout({
   // password titipan tidak boleh memakai sistem sebelum menetapkan passwordnya
   // sendiri. /ganti-password sengaja di luar grup (app) supaya redirect ini
   // tidak memutar pada dirinya sendiri.
-  if (me?.must_change_password) redirect("/ganti-password");
+  //
+  // Akun terkonek Jarvis (jarvis_id terisi) login dengan password HRIS — tidak
+  // punya password sementara lokal, jadi gate ini dilewati untuk mereka.
+  if (me?.must_change_password && !me?.jarvis_id) redirect("/ganti-password");
 
   const div = me?.division ?? "";
   const mgmt = !!(me?.is_od || me?.is_director);
@@ -134,6 +146,7 @@ export default async function AppLayout({
         {seeFinance && <Link href="/finance">Keuangan</Link>}
         {mgmt && <Link href="/okr">Target OKR</Link>}
         {canManage && <Link href="/employees">Kelola Karyawan</Link>}
+        {(mgmt || isLead) && <Link href="/employees/aktivitas">Aktivitas Karyawan</Link>}
 
         {seeCM && sectionHeading("CM Kreator")}
         {(seeCM || div === "BizDev") && <Link href="/meago/creators">Data Kreator</Link>}
@@ -164,9 +177,12 @@ export default async function AppLayout({
 
         {seeCampaign && sectionHeading("Campaign MEA GO")}
         {seeCampaign && <Link href="/meago/campaigns">Campaign MEA GO</Link>}
+        {seeCampaign && <Link href="/meago/laporan-merchant">Laporan Merchant</Link>}
 
         {seeAcq && sectionHeading("Akuisisi Kreator")}
         {seeAcq && <Link href="/acquisition">Akuisisi Kreator</Link>}
+        {seeAcq && <Link href="/acquisition/prospek">Prospek Kreator</Link>}
+        {seeAcq && <Link href="/acquisition/dashboard">Dashboard Akuisisi</Link>}
 
         {seeProj && sectionHeading("Special Project")}
         {seeProj && <Link href="/projects">Special Project</Link>}
@@ -205,6 +221,7 @@ export default async function AppLayout({
 
   return (
     <MobileShell brand="MSDPS" sidebar={sidebar}>
+      <UsageTracker />
       {children}
     </MobileShell>
   );

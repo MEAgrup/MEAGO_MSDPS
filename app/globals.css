@@ -32,6 +32,11 @@ a { color: var(--brand); text-decoration: none; }
   color: #cbd5e1; padding: 9px 12px; border-radius: 8px; display: block; font-weight: 500;
 }
 .sidebar a:hover { background: #1e293b; color: #fff; }
+.sidebar a.active {
+  background: var(--brand); color: #fff; font-weight: 700;
+  box-shadow: inset 3px 0 0 #fff;
+}
+.sidebar a.active:hover { background: var(--brand-dark); }
 .sidebar .spacer { flex: 1; }
 .sidebar .me { font-size: 12px; color: #94a3b8; border-top: 1px solid #1e293b; padding-top: 12px; margin-top: 12px; }
 
@@ -116,6 +121,12 @@ button:disabled { opacity: .55; cursor: not-allowed; }
 .bridge-price-ref-table { width: 100%; font-size: 12px; margin-top: 8px; border-collapse: collapse; }
 .bridge-price-ref-table td { padding: 4px 6px; border-bottom: 1px solid var(--border); vertical-align: top; }
 .bridge-price-ref-table td:first-child { font-weight: 600; white-space: nowrap; }
+
+/* Bridge otomatis (migrasi 0377) — editor "Layanan CDPS". */
+.cdps-plan { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px 12px; margin: 6px 0 14px; }
+.cdps-plan legend { font-size: 13px; font-weight: 600; padding: 0 4px; }
+.cdps-plan .checkbox-inline { display: flex; align-items: center; gap: 6px; font-weight: 500; margin-bottom: 10px; }
+.cdps-plan .checkbox-inline input { width: auto; margin: 0; }
 
 .badge.blue { background: #dbeafe; color: #1d4ed8; }
 .badge.red { background: #fee2e2; color: #b91c1c; }
@@ -258,4 +269,12 @@ table { min-width: 560px; }
   input, select, textarea { max-width: 100%; }
 
   .login-card { width: 100%; max-width: 360px; padding: 24px; }
+}
+
+/* Cetak (Report Kreator Bulanan, /meago/creators/report): sembunyikan navigasi &
+   tombol aksi supaya hasil "Simpan PDF" hanya berisi laporan. */
+@media print {
+  .sidebar, .sidebar-backdrop, .mobile-topbar, .no-print { display: none !important; }
+  .main { padding: 0; max-width: none; }
+  .card { break-inside: avoid; box-shadow: none; }
 }

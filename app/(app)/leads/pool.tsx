@@ -7,6 +7,7 @@ import {
   deleteLeadsBulk,
   updateLeadFields,
   updateLeadStatus,
+  updateLeadStatusBulk,
   type ActionResult,
 } from "@/lib/actions/leads";
 import {
@@ -14,15 +15,24 @@ import {
   CRM_STATUSES,
   HASIL_APPROACH,
   RENEWAL_REQUIRES_STATUS,
+  WEBSITE_LEAD_SOURCE,
   WILAYAH,
   isDealStatus,
   type BrandCategory,
   type CrmStatus,
 } from "@/lib/leads/intake";
 import { IntakeFormFields, type BdOption, type BusinessTypeOptions } from "./intake-fields";
-import { ClaimButton } from "./forms";
+import { ClaimButton, WebsiteClaimButton } from "./forms";
+import { PortalAccessButton } from "@/components/portal-access-button";
 import { RegisterDealModal } from "../deals/forms";
 import { exportRowsToExcel } from "@/lib/xlsx-export";
+
+// Filter jenis usaha: singkat saja (nilai = leads.brand_category).
+const JENIS_USAHA_FILTER = [
+  { value: "Accomodation", label: "ACC" },
+  { value: "TTD", label: "TTD" },
+  { value: "Dining", label: "Dining" },
+] as const;
 
 export type PoolLead = {
   id: string;
@@ -46,7 +56,14 @@ export type PoolLead = {
   tanggal_mulai_kontrak: string | null;
   tanggal_akhir_kontrak: string | null;
   created_at: string;
+  // CTA asal form meago.id (lead_web_attribution, migrasi 0370) — hanya lead website.
+  web_cta?: string | null;
 };
+
+// Lead dari form meago.id yang belum diambil BD mana pun.
+function isUnprocessedWebLead(l: PoolLead): boolean {
+  return l.source === WEBSITE_LEAD_SOURCE && !l.bd_employee_id;
+}
 
 const CRM_STATUS_CLASS: Record<string, string> = {
   Leads: "slate",
@@ -130,6 +147,109 @@ export function LeadPicker({
   );
 }
 
+// StatusFormFields — field modal "Update Status Leads" (Status Baru, approach,
+// benefit/nominal untuk Dealing/Renewal, kontrak, notes) — dipakai bersama
+// oleh mode satu lead (UpdateStatusButton) dan mode bulk (BulkUpdateStatusButton).
+function StatusFormFields({
+  status,
+  onStatusChange,
+  renewalEnabled,
+  renewalHint,
+  benefitOptions,
+}: {
+  status: CrmStatus | "";
+  onStatusChange: (s: CrmStatus) => void;
+  renewalEnabled: boolean;
+  renewalHint?: string;
+  benefitOptions: string[];
+}) {
+  const isDeal = status !== "" && isDealStatus(status);
+  return (
+    <>
+      <label>Status Baru *</label>
+      <select
+        name="crm_status"
+        value={status}
+        onChange={(e) => onStatusChange(e.target.value as CrmStatus)}
+        required
+      >
+        <option value="" disabled>
+          Pilih status…
+        </option>
+        {CRM_STATUSES.map((s) => (
+          <option
+            key={s}
+            value={s}
+            disabled={s === "Renewal" && !renewalEnabled}
+          >
+            {s}
+          </option>
+        ))}
+      </select>
+      <p className="hint">
+        Alur normal: Leads → Approaching → Follow Up → Dealing/Rejected. &quot;Renewal&quot;
+        hanya dapat dipilih dari status Dealing.
+        {renewalHint && <> {renewalHint}</>}
+      </p>
+
+      <div className="row">
+        <div>
+          <label>Approach Via</label>
+          <select name="approach_via" defaultValue="">
+            <option value="">— pilih —</option>
+            {APPROACH_VIA.map((a) => (
+              <option key={a} value={a}>
+                {a}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div>
+          <label>Hasil Approach</label>
+          <select name="hasil_approach" defaultValue="">
+            <option value="">— pilih —</option>
+            {HASIL_APPROACH.map((h) => (
+              <option key={h} value={h}>
+                {h}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      {isDeal && (
+        <>
+          <label>Benefit Dealing *</label>
+          <input name="benefit_dealing" list="benefit-dealing-options" required />
+          <datalist id="benefit-dealing-options">
+            {benefitOptions.map((b) => (
+              <option key={b} value={b} />
+            ))}
+          </datalist>
+
+          <label>Nominal Bayar *</label>
+          <input name="nominal_bayar" type="number" min="0" step="1" required />
+          <p className="hint">Jika barter atau free dapat tuliskan 0.</p>
+        </>
+      )}
+
+      <div className="row">
+        <div>
+          <label>Tanggal Awal Kontrak</label>
+          <input type="date" name="tanggal_mulai_kontrak" />
+        </div>
+        <div>
+          <label>Tanggal Akhir Kontrak</label>
+          <input type="date" name="tanggal_akhir_kontrak" />
+        </div>
+      </div>
+
+      <label>Notes</label>
+      <textarea name="notes" rows={3} />
+    </>
+  );
+}
+
 // UpdateStatusButton — modal alur status CRM. Dipakai dalam dua mode: global
 // (tombol di toolbar tabel, brand dipilih lewat LeadPicker) dan per-baris
 // (tombol "Update" di kolom Aksi, `fixedLead` mengunci brand ke baris itu).
@@ -153,7 +273,6 @@ export function UpdateStatusButton({
   const [leadId, setLeadId] = useState(fixedLead?.id ?? "");
   const [status, setStatus] = useState<CrmStatus | "">("");
   const selected = fixedLead ?? leads.find((l) => l.id === leadId);
-  const isDeal = status !== "" && isDealStatus(status);
 
   useEffect(() => {
     if (state?.ok) {
@@ -204,85 +323,12 @@ export function UpdateStatusButton({
                   </p>
                 )}
 
-                <label>Status Baru *</label>
-                <select
-                  name="crm_status"
-                  value={status}
-                  onChange={(e) => setStatus(e.target.value as CrmStatus)}
-                  required
-                >
-                  <option value="" disabled>
-                    Pilih status…
-                  </option>
-                  {CRM_STATUSES.map((s) => (
-                    <option
-                      key={s}
-                      value={s}
-                      disabled={s === "Renewal" && selected?.crm_status !== RENEWAL_REQUIRES_STATUS}
-                    >
-                      {s}
-                    </option>
-                  ))}
-                </select>
-                <p className="hint">
-                  Alur normal: Leads → Approaching → Follow Up → Dealing/Rejected. &quot;Renewal&quot;
-                  hanya dapat dipilih dari status Dealing.
-                </p>
-
-                <div className="row">
-                  <div>
-                    <label>Approach Via</label>
-                    <select name="approach_via" defaultValue="">
-                      <option value="">— pilih —</option>
-                      {APPROACH_VIA.map((a) => (
-                        <option key={a} value={a}>
-                          {a}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div>
-                    <label>Hasil Approach</label>
-                    <select name="hasil_approach" defaultValue="">
-                      <option value="">— pilih —</option>
-                      {HASIL_APPROACH.map((h) => (
-                        <option key={h} value={h}>
-                          {h}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-
-                {isDeal && (
-                  <>
-                    <label>Benefit Dealing *</label>
-                    <input name="benefit_dealing" list="benefit-dealing-options" required />
-                    <datalist id="benefit-dealing-options">
-                      {benefitOptions.map((b) => (
-                        <option key={b} value={b} />
-                      ))}
-                    </datalist>
-
-                    <label>Nominal Bayar *</label>
-                    <input name="nominal_bayar" type="number" min="0" step="1" required />
-                    <p className="hint">Jika barter atau free dapat tuliskan 0.</p>
-                  </>
-                )}
-
-                <div className="row">
-                  <div>
-                    <label>Tanggal Awal Kontrak</label>
-                    <input type="date" name="tanggal_mulai_kontrak" />
-                  </div>
-                  <div>
-                    <label>Tanggal Akhir Kontrak</label>
-                    <input type="date" name="tanggal_akhir_kontrak" />
-                  </div>
-                </div>
-
-                <label>Notes</label>
-                <textarea name="notes" rows={3} />
+                <StatusFormFields
+                  status={status}
+                  onStatusChange={setStatus}
+                  renewalEnabled={selected?.crm_status === RENEWAL_REQUIRES_STATUS}
+                  benefitOptions={benefitOptions}
+                />
               </div>
               <div className="modal-foot">
                 <button type="button" className="ghost2" onClick={() => setOpen(false)} disabled={pending}>
@@ -290,6 +336,96 @@ export function UpdateStatusButton({
                 </button>
                 <button type="submit" disabled={pending || !leadId || !status}>
                   {pending ? "Menyimpan…" : "Simpan"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+// BulkUpdateStatusButton — "Update Status Leads" saat ada lead dicentang di
+// Pool Lead: semua lead terpilih diubah ke satu status lewat satu server
+// action (updateLeadStatusBulk) — tanpa memilih brand satu per satu. Hanya id
+// yang benar-benar dicentang (lintas halaman/filter) yang dikirim. Renewal
+// aktif bila minimal satu lead terpilih berstatus Dealing; sisanya dilewati
+// server dengan alasan.
+function BulkUpdateStatusButton({
+  selectedLeads,
+  benefitOptions,
+  label,
+  className,
+  onDone,
+}: {
+  selectedLeads: PoolLead[];
+  benefitOptions: string[];
+  label: string;
+  className?: string;
+  onDone: (state: ActionResult) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [state, action, pending] = useActionState<ActionResult | null, FormData>(updateLeadStatusBulk, null);
+  const [status, setStatus] = useState<CrmStatus | "">("");
+  const dealingCount = selectedLeads.filter((l) => l.crm_status === RENEWAL_REQUIRES_STATUS).length;
+  const names = selectedLeads.map((l) => l.brand_name ?? l.lead_name);
+
+  useEffect(() => {
+    if (state?.ok) {
+      setOpen(false);
+      setStatus("");
+      onDone(state);
+    }
+    // onDone sengaja tidak masuk deps — hanya bereaksi pada hasil aksi baru.
+  }, [state]);
+
+  return (
+    <>
+      <button type="button" className={className} onClick={() => setOpen(true)} disabled={selectedLeads.length === 0}>
+        {label}
+      </button>
+      {open && (
+        <div className="modal-backdrop" onClick={() => setOpen(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <h3>Update Status Leads · {selectedLeads.length} lead terpilih</h3>
+              <button type="button" className="sm ghost2" onClick={() => setOpen(false)}>
+                ✕
+              </button>
+            </div>
+            <form action={action}>
+              <div className="modal-body">
+                {state && !state.ok && <div className="err">{state.message}</div>}
+                {selectedLeads.map((l) => (
+                  <input key={l.id} type="hidden" name="lead_ids" value={l.id} />
+                ))}
+                <p className="hint">
+                  <b>{selectedLeads.length} lead terpilih</b>: {names.slice(0, 8).join(", ")}
+                  {names.length > 8 ? `, +${names.length - 8} lainnya` : ""}. Semua akan diubah ke status yang sama.
+                </p>
+
+                <StatusFormFields
+                  status={status}
+                  onStatusChange={setStatus}
+                  renewalEnabled={dealingCount > 0}
+                  renewalHint={
+                    dealingCount > 0 && dealingCount < selectedLeads.length
+                      ? `Hanya ${dealingCount} lead berstatus Dealing — lead lain akan dilewati bila memilih Renewal.`
+                      : undefined
+                  }
+                  benefitOptions={benefitOptions}
+                />
+                <p className="hint">
+                  Field opsional yang dikosongkan (approach, kontrak, notes) tidak menimpa data lead yang sudah ada.
+                </p>
+              </div>
+              <div className="modal-foot">
+                <button type="button" className="ghost2" onClick={() => setOpen(false)} disabled={pending}>
+                  Batal
+                </button>
+                <button type="submit" disabled={pending || !status || selectedLeads.length === 0}>
+                  {pending ? "Menyimpan…" : `Simpan (${selectedLeads.length} lead)`}
                 </button>
               </div>
             </form>
@@ -487,6 +623,9 @@ export function PoolLeadSection({
   nominalHistoryByLead,
   isBizDev,
   canManage,
+  canSendPortal = false,
+  portalEligibleIds = new Set<string>(),
+  portalLinkedIds = new Set<string>(),
 }: {
   leads: PoolLead[];
   bdOptions: BdOption[];
@@ -497,17 +636,25 @@ export function PoolLeadSection({
   nominalHistoryByLead?: Record<string, number[]>;
   isBizDev: boolean;
   canManage: boolean;
+  // Kirim Akses Merchant Portal: BizDev/OD/Director, hanya lead closing
+  // (Dealing/Renewal + ada brand_deals). DB tetap menolak selain itu.
+  canSendPortal?: boolean;
+  portalEligibleIds?: Set<string>;
+  portalLinkedIds?: Set<string>;
 }) {
   const [brandQuery, setBrandQuery] = useState("");
   const [jenisFilter, setJenisFilter] = useState("");
+  const [bdFilter, setBdFilter] = useState("");
   const [wilayahFilter, setWilayahFilter] = useState("");
   const [picQuery, setPicQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
+  const [unprocessedOnly, setUnprocessedOnly] = useState(false);
   const [sortKey, setSortKey] = useState<SortKey>("code");
   const [sortDir, setSortDir] = useState<SortDir>("desc");
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState<(typeof PAGE_SIZES)[number]>(10);
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [bulkStatusMsg, setBulkStatusMsg] = useState<ActionResult | null>(null);
   const [dealingNotificationOpen, setDealingNotificationOpen] = useState(true);
   const [notifQuery, setNotifQuery] = useState("");
   const [notifPage, setNotifPage] = useState(1);
@@ -523,16 +670,19 @@ export function PoolLeadSection({
     return leads.filter((l) => {
       const brand = (l.brand_name ?? l.lead_name).toLowerCase();
       if (brandQ && !brand.includes(brandQ)) return false;
-      if (jenisFilter && l.business_type !== jenisFilter) return false;
+      if (jenisFilter && l.brand_category !== jenisFilter) return false;
+      if (bdFilter && l.bd_employee_id !== bdFilter) return false;
       if (wilayahFilter && l.wilayah !== wilayahFilter) return false;
       if (statusFilter && l.crm_status !== statusFilter) return false;
+      if (unprocessedOnly && !isUnprocessedWebLead(l)) return false;
       if (picQ) {
         const hay = `${l.pic_name_position ?? ""} ${l.pic_phone ?? ""}`.toLowerCase();
         if (!hay.includes(picQ)) return false;
       }
       return true;
     });
-  }, [leads, brandQuery, jenisFilter, wilayahFilter, statusFilter, picQuery]);
+  }, [leads, brandQuery, jenisFilter, bdFilter, wilayahFilter, statusFilter, unprocessedOnly, picQuery]);
+  const unprocessedCount = useMemo(() => leads.filter(isUnprocessedWebLead).length, [leads]);
 
   const sorted = useMemo(() => {
     const dir = sortDir === "asc" ? 1 : -1;
@@ -576,6 +726,14 @@ export function PoolLeadSection({
       else next.add(id);
       return next;
     });
+  }
+
+  // Lead yang benar-benar dicentang (lintas halaman/filter) — sumber kiriman
+  // bulk update status.
+  const selectedLeads = useMemo(() => leads.filter((l) => selected.has(l.id)), [leads, selected]);
+  function onBulkStatusDone(result: ActionResult) {
+    setSelected(new Set());
+    setBulkStatusMsg(result);
   }
 
   const pageIds = paginated.map((l) => l.id);
@@ -747,7 +905,19 @@ export function PoolLeadSection({
             >
               Export Excel
             </button>
-            {canManage && <UpdateStatusButton leads={leads} benefitOptions={benefitOptions} />}
+            {canManage &&
+              (selectedLeads.length > 0 ? (
+                // Ada lead dicentang → mode BULK; tanpa centang → mode lama
+                // (pilih satu brand lewat LeadPicker).
+                <BulkUpdateStatusButton
+                  selectedLeads={selectedLeads}
+                  benefitOptions={benefitOptions}
+                  label={`Update Status Leads (${selectedLeads.length})`}
+                  onDone={onBulkStatusDone}
+                />
+              ) : (
+                <UpdateStatusButton leads={leads} benefitOptions={benefitOptions} />
+              ))}
           </div>
         </div>
 
@@ -773,9 +943,26 @@ export function PoolLeadSection({
             }}
           >
             <option value="">— semua —</option>
-            {jenisUsahaValues.map((j) => (
-              <option key={j} value={j}>
-                {j}
+            {JENIS_USAHA_FILTER.map((j) => (
+              <option key={j.value} value={j.value}>
+                {j.label}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div>
+          <label>BD</label>
+          <select
+            value={bdFilter}
+            onChange={(e) => {
+              setBdFilter(e.target.value);
+              setPage(1);
+            }}
+          >
+            <option value="">— semua —</option>
+            {bdOptions.map((b) => (
+              <option key={b.id} value={b.id}>
+                {b.full_name}
               </option>
             ))}
           </select>
@@ -825,10 +1012,36 @@ export function PoolLeadSection({
             ))}
           </select>
         </div>
+        <div>
+          <label>Lead Website</label>
+          <button
+            type="button"
+            className={unprocessedOnly ? "sm" : "sm ghost2"}
+            onClick={() => {
+              setUnprocessedOnly((v) => !v);
+              setPage(1);
+            }}
+          >
+            Belum diproses ({unprocessedCount})
+          </button>
+        </div>
       </div>
 
-      {canManage && selected.size > 0 && (
+      {bulkStatusMsg && (
         <div style={{ marginBottom: 12 }}>
+          <Msg state={bulkStatusMsg} />
+        </div>
+      )}
+
+      {canManage && selected.size > 0 && (
+        <div className="actions-row" style={{ marginBottom: 12, alignItems: "flex-start" }}>
+          <BulkUpdateStatusButton
+            selectedLeads={selectedLeads}
+            benefitOptions={benefitOptions}
+            label={`Update Status ${selectedLeads.length} Terpilih`}
+            className="sm"
+            onDone={onBulkStatusDone}
+          />
           <BulkDeleteBar ids={[...selected]} />
         </div>
       )}
@@ -877,6 +1090,17 @@ export function PoolLeadSection({
                   <td className="mono">{l.code ?? "—"}</td>
                   <td>
                     {l.brand_name ?? l.lead_name} {l.stale && <span className="badge amber">stale</span>}
+                    {isUnprocessedWebLead(l) && <span className="badge amber">belum diproses</span>}
+                    {canSendPortal && portalEligibleIds.has(l.id) && (
+                      <div style={{ marginTop: 4 }}>
+                        <PortalAccessButton
+                          kind="merchant"
+                          sourceId={l.id}
+                          label={l.brand_name ?? l.lead_name}
+                          resend={portalLinkedIds.has(l.id)}
+                        />
+                      </div>
+                    )}
                     {isDealStatus(l.crm_status) && (
                       <div className="muted" style={{ fontSize: 11 }}>
                         {l.benefit_dealing ?? "—"} · {rupiah(l.nominal_bayar)}
@@ -894,12 +1118,33 @@ export function PoolLeadSection({
                       {l.pic_phone ?? l.phone_normalized ?? "—"}
                     </div>
                   </td>
-                  <td className="muted">{l.source ?? "—"}</td>
+                  <td className="muted">
+                    {l.source === WEBSITE_LEAD_SOURCE ? (
+                      <>
+                        <span className="badge blue">Website MEAGO</span>
+                        {l.web_cta && (
+                          <div className="mono" style={{ fontSize: 11 }} title="CTA asal di meago.id">
+                            {l.web_cta}
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      l.source ?? "—"
+                    )}
+                  </td>
                   <td>
                     <span className={`badge ${CRM_STATUS_CLASS[l.crm_status] ?? "gray"}`}>{l.crm_status}</span>
                   </td>
                   {isBizDev && (
-                    <td>{claimable ? <ClaimButton leadId={l.id} /> : <span className="muted">—</span>}</td>
+                    <td>
+                      {isUnprocessedWebLead(l) ? (
+                        <WebsiteClaimButton leadId={l.id} />
+                      ) : claimable && l.source !== WEBSITE_LEAD_SOURCE ? (
+                        <ClaimButton leadId={l.id} />
+                      ) : (
+                        <span className="muted">—</span>
+                      )}
+                    </td>
                   )}
                   {canManage && (
                     <td className="right">

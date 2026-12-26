@@ -105,8 +105,10 @@ psql -h /tmp -p "$PGPORT" -U postgres -d "$DB" -v ON_ERROR_STOP=1 -q -f "$STUB" 
 rm -f "$STUB"
 
 n=0
+# -1 = satu transaksi per file, sama dengan runner migrasi Supabase (0386 memakai
+# temp table "on commit drop" yang hanya bertahan di dalam transaksi).
 for f in "$ROOT"/supabase/migrations/*.sql; do
-  out=$(psql -h /tmp -p "$PGPORT" -U postgres -d "$DB" -v ON_ERROR_STOP=1 -q -f "$f" 2>&1)
+  out=$(psql -h /tmp -p "$PGPORT" -U postgres -d "$DB" -v ON_ERROR_STOP=1 -q -1 -f "$f" 2>&1)
   if [ $? -ne 0 ]; then
     echo "❌ GAGAL di $(basename "$f")"
     echo "$out" | grep -E "ERROR|FATAL" | head -5

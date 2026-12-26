@@ -5,6 +5,7 @@ import { LeadPicker, type PoolLead } from "../leads/pool";
 import type { BdOption } from "../leads/intake-fields";
 import { BRAND_CATEGORIES, normalizePhone62, type BrandCategory } from "@/lib/leads/intake";
 import { OPS_NAMES, BENTUK_KERJASAMA, type BentukKerjasama } from "@/lib/deals/intake";
+import { CdpsPlanFields } from "./cdps-plan-fields";
 
 export type DealIntakeDefaults = {
   lead_id?: string;
@@ -24,6 +25,12 @@ export type DealIntakeDefaults = {
   konten_needed?: number | "";
   total_jam_live?: number | "";
   brief_link?: string;
+  contract_url?: string;
+  payment_intent?: string;
+  merchant_gmv_baseline?: number | "";
+  merchant_target_gmv?: number | "";
+  link_akun_merchant?: string;
+  kategori_merchant?: string;
 };
 
 // Kolom form "Daftarkan Transaksi" (tab Merchant Deals), dipakai bersama oleh
@@ -41,6 +48,9 @@ export function DealIntakeFields({
   benefitOptions,
   nominalHistoryByLead,
   defaults,
+  withCdpsPlan,
+  withContractUrl,
+  hasFinanceTransaction,
 }: {
   idPrefix: string;
   dealingLeads: PoolLead[];
@@ -48,6 +58,16 @@ export function DealIntakeFields({
   benefitOptions: string[];
   nominalHistoryByLead?: Record<string, number[]>;
   defaults?: DealIntakeDefaults;
+  // Migrasi 0377: form "Daftarkan Transaksi" ikut memilih layanan CDPS (atau
+  // "Tidak perlu CDPS") untuk deal Berbayar. Form edit tidak — rencana CDPS
+  // deal yang sudah ada diatur lewat tombol "Layanan CDPS" di barisnya.
+  withCdpsPlan?: boolean;
+  // Migrasi 0385: form "Daftarkan Transaksi" meminta link kontrak SPK/MoU
+  // (wajib untuk Berbayar). Form edit tidak — link deal yang sudah ada
+  // diisi/diganti lewat kolom "Kontrak SPK/MoU" di barisnya, tanpa approval.
+  withContractUrl?: boolean;
+  // Deal sudah punya transaksi Finance ⇒ pilihan cara bayar tidak relevan lagi.
+  hasFinanceTransaction?: boolean;
 }) {
   const [leadId, setLeadId] = useState(defaults?.lead_id ?? "");
   const [bdId, setBdId] = useState(defaults?.bd_id ?? "");
@@ -211,7 +231,7 @@ export function DealIntakeFields({
         </div>
       </div>
 
-      {kategori === "Dining" && (
+      {(kategori === "Dining" || bentuk === "Berbayar") && (
         <div className="row">
           <div>
             <label>Tanggal Awal Kerjasama *</label>
@@ -265,6 +285,80 @@ export function DealIntakeFields({
         <p className="hint">Belum ada nominal tercatat untuk {selectedLeadLabel || "POI/Merchant ini"} — isi manual.</p>
       )}
 
+      {bentuk === "Berbayar" && !hasFinanceTransaction && (
+        <>
+          <label>Cara Bayar Klien *</label>
+          <select name="payment_intent" defaultValue={defaults?.payment_intent ?? "Lunas"} required>
+            <option value="Lunas">Lunas</option>
+            <option value="Bayar Sebagian">Bayar Sebagian (DP)</option>
+            <option value="Termin">Termin</option>
+            <option value="Bayar di Belakang">Bayar di Belakang</option>
+          </select>
+          <p className="hint">
+            Transaksi Finance dibuat otomatis saat deal disimpan — Finance tinggal memverifikasi pembayaran.
+          </p>
+        </>
+      )}
+
+      {bentuk === "Berbayar" && withContractUrl && (
+        <>
+          <label>Link Kontrak SPK/MoU *</label>
+          <input
+            name="contract_url"
+            type="url"
+            pattern="https?://.+"
+            placeholder="https://drive.google.com/…"
+            defaultValue={defaults?.contract_url ?? ""}
+            required
+          />
+          <p className="hint">
+            Link SPK/MoU yang sudah ditandatangani merchant (pastikan akses link bisa dibuka Finance). Finance
+            mengecek link ini sebelum meng-ACC pembayaran.
+          </p>
+        </>
+      )}
+
+      {/* Migrasi 0379 (email Tim OD 2026-10-30): Baseline & Target diisi BD,
+          diteruskan ke Head/AM di CDPS lewat Bridge. */}
+      <div className="row">
+        <div>
+          <label>GMV Baseline</label>
+          <input name="merchant_gmv_baseline" type="number" min="0" step="1" defaultValue={defaults?.merchant_gmv_baseline ?? ""} />
+        </div>
+        <div>
+          <label>Target GMV{withCdpsPlan ? " *" : ""}</label>
+          <input
+            name="merchant_target_gmv"
+            type="number"
+            min="1"
+            step="1"
+            defaultValue={defaults?.merchant_target_gmv ?? ""}
+            required={withCdpsPlan}
+          />
+        </div>
+      </div>
+      <div className="row">
+        <div>
+          <label>Link Akun Merchant</label>
+          <input
+            name="link_akun_merchant"
+            type="url"
+            placeholder="https://…"
+            defaultValue={defaults?.link_akun_merchant ?? ""}
+          />
+        </div>
+        <div>
+          <label>Kategori Merchant</label>
+          <input
+            name="kategori_merchant"
+            maxLength={100}
+            placeholder="mis. F&B, Fashion"
+            defaultValue={defaults?.kategori_merchant ?? ""}
+          />
+        </div>
+      </div>
+      <p className="hint">GMV Baseline &amp; Target GMV diteruskan ke Head/AM di CDPS bersama deal ini.</p>
+
       <label>Benefit Diberikan *</label>
       <input name="benefit" list={benefitDatalistId} defaultValue={defaults?.benefit ?? ""} required />
       <datalist id={benefitDatalistId}>
@@ -317,6 +411,8 @@ export function DealIntakeFields({
 
       <label>Link Brief / Brief</label>
       <textarea name="brief_link" rows={3} defaultValue={defaults?.brief_link ?? ""} />
+
+      {withCdpsPlan && bentuk === "Berbayar" && <CdpsPlanFields />}
     </>
   );
 }

@@ -2,17 +2,16 @@
 
 import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
+import { isBrandCategory, isIntakeSource, isWilayah, normalizePhone62 } from "@/lib/leads/intake";
 import {
-  isApproachVia,
-  isBrandCategory,
-  isCrmStatus,
-  isDealStatus,
-  isHasilApproach,
-  isIntakeSource,
-  isWilayah,
-  normalizePhone62,
-  RENEWAL_REQUIRES_STATUS,
-} from "@/lib/leads/intake";
+  BULK_STATUS_MAX,
+  bulkLeadLabel,
+  bulkPatch,
+  planBulkStatus,
+  readStatusPatch,
+  statusSkipReason,
+  type BulkLeadRef,
+} from "@/lib/leads/status-update";
 
 // requiresForce: lead/prospek tidak terhapus karena FK prospect_attempts →
 // leads (23503) — UI menampilkan tombol "Hapus + Prospek Terkait" yang
@@ -142,7 +141,8 @@ export async function updateLeadFields(
 
 // Tombol "Update Status Leads". Renewal hanya boleh dari Dealing (ditegakkan
 // ulang di DB); Benefit Dealing & Nominal Bayar hanya wajib/terkirim saat status
-// Dealing/Renewal.
+// Dealing/Renewal. Aturannya di lib/leads/status-update.ts (dipakai bersama
+// dengan updateLeadStatusBulk).
 export async function updateLeadStatus(
   _prev: ActionResult | null,
   formData: FormData
@@ -152,64 +152,105 @@ export async function updateLeadStatus(
   if (!canManage(me)) return { ok: false, message: "Tidak berwenang mengubah status lead." };
 
   const lead_id = String(formData.get("lead_id") || "");
-  const crm_status = String(formData.get("crm_status") || "");
-  if (!lead_id || !crm_status) {
+  if (!lead_id) {
     return { ok: false, message: "[data tidak lengkap, silahkan lengkapi semua pertanyaan wajib!]" };
   }
-  if (!isCrmStatus(crm_status)) return { ok: false, message: "[status tidak dikenal]" };
+  const parsed = readStatusPatch((k) => String(formData.get(k) ?? ""));
+  if ("error" in parsed) return { ok: false, message: parsed.error };
+  const { patch } = parsed;
 
-  const approach_via = String(formData.get("approach_via") || "");
-  if (approach_via && !isApproachVia(approach_via)) {
-    return { ok: false, message: "[approach via tidak dikenal]" };
-  }
-  const hasil_approach = String(formData.get("hasil_approach") || "");
-  if (hasil_approach && !isHasilApproach(hasil_approach)) {
-    return { ok: false, message: "[hasil approach tidak dikenal]" };
-  }
-
-  const patch: Record<string, unknown> = {
-    crm_status,
-    approach_via: approach_via || null,
-    hasil_approach: hasil_approach || null,
-    notes: String(formData.get("notes") || "").trim() || null,
-    tanggal_mulai_kontrak: String(formData.get("tanggal_mulai_kontrak") || "") || null,
-    tanggal_akhir_kontrak: String(formData.get("tanggal_akhir_kontrak") || "") || null,
-  };
-
-  if (isDealStatus(crm_status)) {
-    const benefit_dealing = String(formData.get("benefit_dealing") || "").trim();
-    if (!benefit_dealing) {
-      return { ok: false, message: "[benefit dealing wajib diisi untuk status Dealing/Renewal]" };
-    }
-    const nominalRaw = String(formData.get("nominal_bayar") || "").trim();
-    if (nominalRaw === "") {
-      return { ok: false, message: "[nominal bayar wajib diisi — tulis 0 jika barter/gratis]" };
-    }
-    const nominal_bayar = Number(nominalRaw.replace(/[^0-9.-]/g, ""));
-    if (!Number.isFinite(nominal_bayar) || nominal_bayar < 0) {
-      return { ok: false, message: "[nominal bayar tidak valid]" };
-    }
-    patch.benefit_dealing = benefit_dealing;
-    patch.nominal_bayar = nominal_bayar;
-  }
-
-  if (crm_status === "Renewal") {
+  if (patch.crm_status === "Renewal") {
     // Pengecekan ramah di sini; DB (leads_validate) tetap otoritas final.
     const { data: current } = await supabase
       .from("leads")
       .select("crm_status")
       .eq("id", lead_id)
       .maybeSingle();
-    if (current?.crm_status !== RENEWAL_REQUIRES_STATUS) {
-      return { ok: false, message: "[Renewal hanya dapat dipilih dari status Dealing]" };
-    }
+    const reason = statusSkipReason(current?.crm_status, patch.crm_status);
+    if (reason) return { ok: false, message: reason };
   }
 
   const { error } = await supabase.from("leads").update(patch).eq("id", lead_id);
   if (error) return { ok: false, message: `Gagal mengubah status: ${error.message}` };
 
   revalidatePath("/leads");
-  return { ok: true, message: `Status lead diubah ke ${crm_status}.` };
+  return { ok: true, message: `Status lead diubah ke ${patch.crm_status}.` };
+}
+
+// Bulk "Update Status Leads" — lead yang dicentang di Pool Lead (input
+// name="lead_ids", satu per centang) diubah ke status yang sama dalam satu
+// aksi. Aturan per lead tetap berlaku: yang tidak memenuhi (mis. Renewal dari
+// non-Dealing) DILEWATI dengan alasan, sisanya tetap diupdate.
+//
+// Satu UPDATE ... WHERE id IN (...) untuk semua lead yang lolos — trigger
+// per-baris (leads_validate, riwayat status 0338, audit, portal revoke 0372)
+// tetap jalan untuk setiap baris, sama seperti update tunggal. Bila DB
+// menolak salah satu baris, seluruh statement batal; saat itu diulang per
+// lead supaya lead lain tetap tersimpan & penolakan terlapor per lead.
+export async function updateLeadStatusBulk(
+  _prev: ActionResult | null,
+  formData: FormData
+): Promise<ActionResult> {
+  const { supabase, user, me } = await ctx();
+  if (!user || !me) return { ok: false, message: "Tidak terautentikasi." };
+  if (!canManage(me)) return { ok: false, message: "Tidak berwenang mengubah status lead." };
+
+  const ids = [...new Set(formData.getAll("lead_ids").map(String).filter(Boolean))];
+  if (ids.length === 0) return { ok: false, message: "Pilih minimal satu lead untuk diubah statusnya." };
+  if (ids.length > BULK_STATUS_MAX) {
+    return { ok: false, message: `Maksimal ${BULK_STATUS_MAX} lead per update — kurangi centang lalu ulangi.` };
+  }
+
+  const parsed = readStatusPatch((k) => String(formData.get(k) ?? ""));
+  if ("error" in parsed) return { ok: false, message: parsed.error };
+  const target = parsed.patch.crm_status;
+  const patch = bulkPatch(parsed.patch);
+
+  const current: BulkLeadRef[] = [];
+  for (let i = 0; i < ids.length; i += 200) {
+    const { data, error } = await supabase
+      .from("leads")
+      .select("id, code, brand_name, lead_name, crm_status")
+      .in("id", ids.slice(i, i + 200));
+    if (error) return { ok: false, message: `Gagal membaca lead terpilih: ${error.message}` };
+    current.push(...((data as BulkLeadRef[] | null) ?? []));
+  }
+
+  const { eligible, skipped } = planBulkStatus(ids, current, target);
+  let updated = 0;
+  if (eligible.length > 0) {
+    const eligibleIds = eligible.map((l) => l.id);
+    for (let i = 0; i < eligibleIds.length; i += 200) {
+      const chunk = eligibleIds.slice(i, i + 200);
+      const { error } = await supabase.from("leads").update(patch).in("id", chunk);
+      if (!error) {
+        updated += chunk.length;
+        continue;
+      }
+      for (const id of chunk) {
+        const { error: rowErr } = await supabase.from("leads").update(patch).eq("id", id);
+        const lead = eligible.find((l) => l.id === id)!;
+        if (rowErr) skipped.push({ label: bulkLeadLabel(lead), reason: rowErr.message });
+        else updated++;
+      }
+    }
+  }
+
+  if (updated > 0) {
+    revalidatePath("/leads");
+    revalidatePath("/deals");
+  }
+  const preview = skipped
+    .slice(0, 10)
+    .map((s) => `${s.label}: ${s.reason}`)
+    .join("; ");
+  const more = skipped.length > 10 ? ` (+${skipped.length - 10} lagi)` : "";
+  return {
+    ok: updated > 0,
+    message: `${updated} lead diubah ke ${target}${
+      skipped.length ? `, ${skipped.length} dilewati — ${preview}${more}` : ""
+    }.`,
+  };
 }
 
 export async function deleteLead(
@@ -333,6 +374,26 @@ export async function claimLead(
 
   revalidatePath("/leads");
   return { ok: true, message: "Lead diambil — prospek [Pending Validation] dibuat." };
+}
+
+// Lead dari form meago.id masuk tanpa BD; "Ambil Lead" mengisi BD = pengklik
+// secara atomik (RPC claim_website_lead, migrasi 0370) — dua BD klik bersamaan,
+// satu menang.
+export async function claimWebsiteLead(
+  _prev: ActionResult | null,
+  formData: FormData
+): Promise<ActionResult> {
+  const { supabase, user, me } = await ctx();
+  if (!user || !me) return { ok: false, message: "Tidak terautentikasi." };
+
+  const lead_id = String(formData.get("lead_id") || "");
+  if (!lead_id) return { ok: false, message: "Lead tidak valid." };
+
+  const { error } = await supabase.rpc("claim_website_lead", { p_lead_id: lead_id });
+  if (error) return { ok: false, message: error.message };
+
+  revalidatePath("/leads");
+  return { ok: true, message: "Lead website diambil — Anda BD-nya sekarang." };
 }
 
 export async function advanceAttempt(
