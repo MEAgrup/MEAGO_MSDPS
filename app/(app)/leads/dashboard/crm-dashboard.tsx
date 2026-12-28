@@ -3,6 +3,7 @@
 import { useMemo, useState } from "react";
 import { hariDesimal, num, rupiah, tanggal } from "@/lib/format";
 import { APPROACH_VIA, CRM_STATUSES, type CrmStatus } from "@/lib/leads/intake";
+import { dateOnly, filterDashLeads, inRange } from "@/lib/leads/crm-dashboard-data";
 import { BarChart, CHART_COLORS, LineChart, PieChart } from "@/components/charts";
 import { exportRowsToExcel } from "@/lib/xlsx-export";
 
@@ -62,17 +63,6 @@ const SKEMA_COLOR: Record<string, string> = {
   "Free/Barter": CHART_COLORS.orange,
 };
 
-function dateOnly(iso: string): string {
-  return iso.slice(0, 10);
-}
-
-function inRange(iso: string, start: string, end: string): boolean {
-  const d = dateOnly(iso);
-  if (start && d < start) return false;
-  if (end && d > end) return false;
-  return true;
-}
-
 function shortDate(d: string): string {
   const parts = d.split("-");
   return `${parts[2]}/${parts[1]}`;
@@ -105,13 +95,7 @@ export function CrmDashboard({
   const [statusFilter, setStatusFilter] = useState<CrmStatus | "">("");
 
   const filteredLeads = useMemo(
-    () =>
-      leads.filter(
-        (l) =>
-          inRange(l.created_at, startDate, endDate) &&
-          (!bdFilter || l.bd_employee_id === bdFilter) &&
-          (!statusFilter || l.crm_status === statusFilter)
-      ),
+    () => filterDashLeads(leads, { startDate, endDate, bdFilter, statusFilter }),
     [leads, startDate, endDate, bdFilter, statusFilter]
   );
 
@@ -343,7 +327,7 @@ export function CrmDashboard({
                 "Leads",
                 filteredLeads.map((l) => ({
                   "Nama BD": (l.bd_employee_id && bdNameById[l.bd_employee_id]) ?? "",
-                  "Tanggal Scouting": l.created_at?.slice(0, 10) ?? "",
+                  "Tanggal Scouting": l.created_at ? dateOnly(l.created_at) : "",
                   Status: l.crm_status,
                   "Brand / Merchant / POI": l.brand_name ?? l.lead_name,
                   "Kategori Brand": l.brand_category ?? "",

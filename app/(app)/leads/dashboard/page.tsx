@@ -1,5 +1,6 @@
 import { redirect } from "next/navigation";
 import { getCachedClient, getSessionUser, getEmployee } from "@/lib/supabase/server";
+import { fetchAllRows, type PagedReadClient } from "@/lib/leads/crm-dashboard-data";
 import { CrmDashboard, type DashLead, type DashDeal, type DashHistory } from "./crm-dashboard";
 
 const LEAD_COLUMNS =
@@ -10,10 +11,19 @@ const DEAL_COLUMNS = "id, brand_name, lead_id, bd_id, kategori_poi, bentuk_kerja
 
 const HISTORY_COLUMNS = "lead_id, from_status, to_status, changed_at";
 
+// Gagal baca = error terlihat (error boundary), bukan dashboard kosong/terpotong yang
+// tampak sah.
+function rowsOrThrow<T>(r: { ok: true; rows: T[] } | { ok: false; message: string }, table: string): T[] {
+  if (!r.ok) throw new Error(`Gagal memuat data Dashboard CRM (${table}): ${r.message}`);
+  return r.rows;
+}
+
 // Dashboard CRM — tab analitik di bawah "Leads & Prospek". Sengaja mengambil
 // SELURUH baris (tanpa filter tanggal di query) lalu filter/agregasi di client
 // (CrmDashboard) — konsisten dengan pola Pool Lead & Daftar Deal yang sudah
-// ada di app ini (fetch sekali, filter interaktif di browser).
+// ada di app ini (fetch sekali, filter interaktif di browser). Tiga tabel
+// dibaca PER HALAMAN (fetchAllRows): satu select dipotong PostgREST di 1000
+// baris, dan dengan urutan menaik yang terpotong justru baris terbaru.
 export default async function CrmDashboardPage() {
   const user = await getSessionUser();
   if (!user) redirect("/login");
@@ -26,12 +36,17 @@ export default async function CrmDashboardPage() {
 
   const supabase = await getCachedClient();
 
-  const [{ data: leadsRaw }, { data: dealsRaw }, { data: historyRaw }, { data: emps }] = await Promise.all([
-    supabase.from("leads").select(LEAD_COLUMNS).order("created_at", { ascending: true }),
-    supabase.from("brand_deals").select(DEAL_COLUMNS).order("created_at", { ascending: true }),
-    supabase.from("lead_status_history").select(HISTORY_COLUMNS).order("changed_at", { ascending: true }),
+  const paged = supabase as unknown as PagedReadClient;
+
+  const [leadsRes, dealsRes, historyRes, { data: emps }] = await Promise.all([
+    fetchAllRows<DashLead>(paged, "leads", LEAD_COLUMNS, "created_at"),
+    fetchAllRows<DashDeal>(paged, "brand_deals", DEAL_COLUMNS, "created_at"),
+    fetchAllRows<DashHistory>(paged, "lead_status_history", HISTORY_COLUMNS, "changed_at"),
     supabase.from("employees").select("id, full_name, division, active"),
   ]);
+  const leads = rowsOrThrow(leadsRes, "leads");
+  const deals = rowsOrThrow(dealsRes, "brand_deals");
+  const history = rowsOrThrow(historyRes, "lead_status_history");
 
   const employees = (emps as { id: string; full_name: string; division: string; active: boolean | null }[] | null) ?? [];
   const bdNameById: Record<string, string> = Object.fromEntries(employees.map((e) => [e.id, e.full_name]));
@@ -49,9 +64,9 @@ export default async function CrmDashboardPage() {
       </p>
 
       <CrmDashboard
-        leads={(leadsRaw as DashLead[] | null) ?? []}
-        deals={(dealsRaw as DashDeal[] | null) ?? []}
-        history={(historyRaw as DashHistory[] | null) ?? []}
+        leads={leads}
+        deals={deals}
+        history={history}
         bdOptions={bdOptions}
         bdNameById={bdNameById}
       />
