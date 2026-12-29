@@ -7,6 +7,32 @@ dari sisi MSDPS. Ringkasan status implementasi tetap di `docs/BUILD_PLAN.md`.
 
 ---
 
+## 2026-12-28 — Fix Dashboard CRM: filter bulan berjalan kosong & Total Leads berhenti di 1.000
+
+**Sumber:** email feedback 1a2b737194078307 (27 Des 2026) — Ajeng (Bizdev Staff) via Tim OD,
+dilaporkan 21 Des 2026. Halaman Bizdev & Admin Ops → Dashboard CRM (`/leads/dashboard`).
+
+- **Akar masalah:** `leads`, `brand_deals`, dan `lead_status_history` dibaca dengan satu
+  select tanpa paging, urut menaik. Supabase memotong di 1000 baris, jadi yang hilang
+  justru baris TERBARU; filter di client lalu bekerja di atas data terpotong (bulan
+  berjalan = 0, bulan lampau masih tampil, tanpa filter = 1.000 persis). Kartu berbasis
+  deal masih berisi — konsisten dengan `brand_deals` yang belum melewati 1000 baris.
+- **Fix:** `lib/leads/crm-dashboard-data.ts` — `fetchAllRows` membaca ketiga tabel per
+  halaman (`range`) sampai habis, pola `fetchAllCreators`. Urut kolom waktu lalu `id`:
+  Import Excel menyimpan ribuan lead dalam satu INSERT (created_at identik), tanpa pemecah
+  seri baris bisa dobel/terlewat antar halaman. Definisi metrik, kolom, RLS, dan pola
+  "fetch sekali, filter di browser" TIDAK berubah. Gagal baca sekarang melempar error
+  (error boundary) — dulu diam-diam jadi dashboard kosong.
+- **Tanggal WIB:** filter periode, "Tanggal Scouting" (tabel & export), dan timeseries
+  approaching memakai tanggal kalender WIB (`wibYMD`), bukan potongan string UTC — lead
+  yang dibuat 00.00–06.59 WIB dulu jatuh ke tanggal sebelumnya.
+- **Di luar scope (belum diubah):** Pool Lead (`app/(app)/leads/page.tsx`) dan Daftar Deal
+  (`app/(app)/deals/page.tsx`) juga membaca tanpa paging, urut MENURUN — di sana yang
+  terpotong baris TERLAMA begitu tabel melewati 1000 baris.
+- **Test:** `scripts/qc_crm_dashboard.mjs` (CI). **Tanpa migrasi.**
+
+---
+
 ## 2026-12-02 — Fix upload & riwayat GMV Video: "numeric field overflow" & "statement timeout" (0389)
 
 **Sumber:** bug report Rizal (CM Lead) 2026-12-01.

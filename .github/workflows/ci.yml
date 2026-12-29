@@ -33,3 +33,5 @@ jobs:
         run: node scripts/qc_deal_import_leads.mjs
       - name: QC bulk Update Status Leads (Renewal dari non-Dealing dilewati)
         run: node scripts/qc_lead_status_bulk.mjs
+      - name: QC Dashboard CRM (filter bulan berjalan kosong, >1000 baris, tanggal WIB)
+        run: node scripts/qc_crm_dashboard.mjs
